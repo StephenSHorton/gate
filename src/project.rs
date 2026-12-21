@@ -714,9 +714,18 @@ pub fn sourcemap(d: &Desired, services: &BTreeMap<String, String>) -> Value {
     json!({"name": d.name, "className": "DataModel", "children": children})
 }
 
+/// Explicit project choice. Missing means legacy behavior, never implied consent to land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Workflow {
+    Solo,
+    Team,
+}
+
 /// Shared delivery constraints. These protect against mistakes, not hostile local clients.
 #[derive(Debug, Default)]
 pub struct DeliveryPolicy {
+    pub workflow: Option<Workflow>,
     pub require_copy: bool,
     pub land_branch: Option<String>,
 }
@@ -727,8 +736,16 @@ impl DeliveryPolicy {
     }
 
     pub fn parse(v: &Value) -> Result<Self, String> {
+        let workflow = match v.pointer("/gate/workflow") {
+            None => None,
+            Some(value) => Some(match value.as_str() {
+                Some("solo") => Workflow::Solo,
+                Some("team") => Workflow::Team,
+                _ => return Err("gate.workflow must be \"solo\" or \"team\"".into()),
+            }),
+        };
         let require_copy = match v.pointer("/gate/requireCopy") {
-            None => false,
+            None => workflow.is_some(),
             Some(value) => value.as_bool().ok_or("gate.requireCopy must be true or false")?,
         };
         let land_branch = match v.pointer("/gate/landBranch") {
@@ -745,7 +762,19 @@ impl DeliveryPolicy {
                 Some(name.to_string())
             }
         };
-        Ok(Self { require_copy, land_branch })
+        if workflow.is_some() && !require_copy {
+            return Err("gate.workflow requires private copies. Remove gate.requireCopy or set it to true".into());
+        }
+        let land_branch = land_branch.or_else(|| workflow.map(|_| "main".into()));
+        Ok(Self { workflow, require_copy, land_branch })
+    }
+
+    pub fn check_land(&self, branch: &str, integration_owner: bool) -> Result<(), String> {
+        self.check_shared(Some(branch))?;
+        if self.workflow == Some(Workflow::Team) && !integration_owner {
+            return Err(format!("gate.workflow is team. Submit a pull request to {branch}. Only the designated integration owner should run gate land --integration-owner after review"));
+        }
+        Ok(())
     }
 
     pub fn check_shared(&self, land: Option<&str>) -> Result<(), String> {

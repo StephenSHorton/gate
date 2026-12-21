@@ -4,6 +4,13 @@ description: The one skill for Roblox Studio work (any card or task that uses St
 ---
 
 # Working on a gate place
+Run `gate workflow --json` in the intended worktree before starting and again before delivery. Use `--project <path>` for each project. Read the current setting every time, including when working without Hearth. Never change policy to unblock your task. If it changes or conflicts with your assignment, pause shared delivery and resolve it with the owner.
+
+- **team**. Use a feature branch, its own worktree and a private copy. Push the feature branch when authorized, open a pull request against `landBranch` and hand off the link, SHA and test results. Stop there. Never merge, land or use `--integration-owner` unless explicitly designated to integrate after review.
+- **solo**. Work and test in a private copy. The author handles authorized integration and landing from `landBranch`.
+- **unset**. Follow project instructions. If delivery ownership is unclear, ask before merging or landing. Never infer solo from a quiet workspace.
+
+Use `landBranch` wherever this guide says `main`. Check `registeredCopies` against `gate copy list` for the right place and live connection. Use `gate push --copy <id>`. Create a copy if missing. An offline registration alone cannot establish that Studio is connected.
 
 One Team Create place, the **shared place**, is where everything merges. You don't work in it. You work in:
 
@@ -17,7 +24,7 @@ Throughout this skill:
 - "you" is your session name
 - "the person" is whoever owns the place (Stephen on his PC)
 
-**Without Hearth** (you work alone, or a person runs their agents by hand): "your card" is a short task id you pick (`fix-door`), and blockers, questions and the hand-in go straight to the person. The Hearth steps (card threads, `hand_in`, `take_resource`, `p_machine`/`p_held`, the play lock) don't apply: finish by landing and `gate copy rm`, and don't play the shared place. Coord claims matter only for live edits in a shared place that has `ServerStorage.AgentTools` and hasn't retired Coord (`gate world coord`). "For the lead" applies when you start several agents yourself.
+**Without Hearth** (you work alone, or a person runs their agents by hand): "your card" is a short task id you pick (`fix-door`), and blockers, questions and the hand-in go straight to the person. The Hearth steps (card threads, `hand_in`, `take_resource`, `p_machine`/`p_held`, the play lock) don't apply: follow the workflow above, and don't play the shared place. Coord claims matter only for live edits in a shared place that has `ServerStorage.AgentTools` and hasn't retired Coord (`gate world coord`). "For the lead" applies when you start several agents yourself.
 
 This is the only Roblox skill. A place without gate (no project file with `servePlaceIds`) gets gate set up first ("Setting up a new place for gate"): ask the lead, and don't work in its Studio until then.
 
@@ -140,17 +147,17 @@ Without `--copy` it is a one-shot run of the project's specs in a fresh hidden t
 
 ### 8. Land
 
-Check the project first. With `gate.requireCopy` true, even a push preview needs a copy. If `gate.landBranch` is set, use it wherever this guide says `main`. Only that branch may land. Respect repository review rules and designated release owners. When the owner handles shared delivery, hand off your branch and test results to them instead of landing it yourself.
+Recheck `gate workflow --json`. In team mode, feature authors submit the PR and skip to hand-in below. Only the designated integration owner proceeds after review, using `--integration-owner` on every land command including previews.
 
-**Land each working piece as it's done,** so the person sees the game grow in Studio. Don't let finished, tested work sit on a branch, or wait for a yes that rule 9 doesn't ask for.
+For reviewed team work, sync the approved integration branch and start at step 3. Respect repository merge rules and permissions.
 
-You land your own card:
+For solo integration or explicitly authorized local merges:
 
-1. Merge `main` into your branch, with a message that ends in your commits' `Co-Authored-By` trailer (a plain `git merge main` writes a message without it):
+1. Merge the integration branch into your branch following repository commit conventions.
    ```sh
-   git merge main -m "Merge main into <card>" -m "Co-Authored-By: <your model> <noreply@anthropic.com>"
+   git merge main
    ```
-   (the same trailer line your other commits end with). If a unit file conflicts (`CONFLICT ... world/units/<unit>.rbxm`), run `gate world merge <unit> --json` (see "Unit file conflicts"), then `git commit` to finish the merge. Then build, `gate push` (into the copy), `gate world push`, `gate test`, and playtest whatever the merge touched.
+   If a unit file conflicts (`CONFLICT ... world/units/<unit>.rbxm`), run `gate world merge <unit> --json` (see "Unit file conflicts"), then `git commit` to finish the merge. Then build, `gate push` (into the copy), `gate world push`, `gate test`, and playtest whatever the merge touched.
 2. Fast-forward `main` to your branch where `main` is checked out (the main worktree):
    ```sh
    git -C <main worktree> merge --ff-only <card>
@@ -200,6 +207,8 @@ The record lives in the place, so a land from another PC (a collaborator's own g
 
 ### 9. Finish
 
+Keep the copy and worktree while review or integration is pending. Clean up only after checking for unsaved work and active users.
+
 ```sh
 gate copy rm <card>      # stops its Studio and deletes the copy
 git worktree remove ../<repo>-<card>     # when the card's work is merged and landed
@@ -211,7 +220,7 @@ git worktree remove ../<repo>-<card>     # when the card's work is merged and la
 - Follow-up cards you create are pinned to the PC that runs `gate serve` (`p_machine`) and held (`p_held`) unless the lead said to start them: the board starts cards on its own.
 - Hand in the commit with `hand_in`:
   - `what_changed`: files and systems changed, every **Interface** you added (below), and any world paths you changed live
-  - `how_checked`: `gate test` JSON counts and the commit it tested (`tested.commit`; say so when `tested.dirty` is true, and hand in a whole run: `tested.partial` means only some specs ran), lint counts, what the playtest showed, and the land (`main` sha, `landed`). `gate world status --shared --json` shows per copy the commit last tested there, how far it is behind `main` and the landed commit, how old the copy's base is (`behindSecs`) and whether its Studio version differs from the shared Studio's: re-test when your commit is behind `main`
+  - `how_checked`: `gate test` JSON counts and the commit it tested (`tested.commit`; say so when `tested.dirty` is true, and hand in a whole run: `tested.partial` means only some specs ran), lint counts, what the playtest showed, and the PR link for pending team work or the land (`main` sha, `landed`). `gate world status --shared --json` shows per copy the commit last tested there, how far it is behind `main` and the PR link for pending team work or the landed commit, how old the copy's base is (`behindSecs`) and whether its Studio version differs from the shared Studio's: re-test when your commit is behind `main`
   - `not_proven`: a one-line reason for each done-when point with no proof (data paths in a copy, an interface another card hasn't landed yet, a land you couldn't do)
 
 ## Resources: share the PC
@@ -451,13 +460,13 @@ Cards running together depend on each other's names: an attribute, a world hook,
 - **Ready?** `gate doctor --json` on the PC that runs serve: exit 1 means a check failed (no Studio, Studio signed out, an old Gate plugin, no sign-in or key, a RAM alarm). Exit 0 can still carry checks with `level: "warn"`: no serve, no RAM for another hidden Studio, Studio's sign-in not confirmed, plugins in the way. Read those too. A check's `fix` is usually for the person: tell them. Plugins in the way (Rojo's, JestRobloxRunner) and an old or missing Gate plugin: `gate doctor --fix --json` moves those plugins into `~/.gate/plugins-moved/<time>/` (never deletes; `fixed.moved[].restore` moves each back) and installs the Gate plugin; tell the person what moved and that open Studios need a restart. It also moves auto-recovery files ended copies left (`recoveryFiles`) into `~/.gate/recovery-moved/<time>/`, where gate deletes them after 14 days.
 - **Budget:** at most 3 copy Studios on the PC (`gate test` Studios come on top, limited by RAM only). Run no more Studio cards at once than fit (`gate copy list` shows the budget); the rest wait with `gate studio up --wait` or stay held. After a run, `gate copy prune` clears left-over copies.
 - **Pin every card to the computer that runs `gate serve`** (the one with Studio, Windows or a Mac), and hold it (`p_held`) until you start it on purpose. On a Mac a hidden Studio's window flashes briefly as it starts, and a crash shows macOS's "quit unexpectedly" dialog for that copy.
-- **Landing order:** cards land themselves, one at a time per repo. When two cards change the same shared file, the second merges `main` and re-tests before it lands; that's the whole protocol.
+- **Landing order**. Read `gate workflow --json`. In team mode name an integration owner and route reviewed PRs through them. Serialize lands per repo and retest changes affected by integration.
 - **While they run:** quote `gate copy list`, `gate status` and `Coord.summary()` (where Coord isn't retired); don't state from memory. Re-read the board before saying it's clear.
 - **Saving the shared place:** Team Create autosaves; don't save by hand.
 
 ## Setting up a new place for gate
 
 - The project file lists the place in `servePlaceIds`; with `gate serve` already running, `gate serve add <file>` serves it at once (no restart; copies keep running). Otherwise `gate serve --project <file>` runs on the PC with the shared place open in the person's Studio and the Gate plugin installed (`gate plugin install`, then they restart Studio).
-- First land: `gate land --init`, as soon as something works. Don't ask if the person gave this project the place and it's empty (only Roblox's defaults); ask if it holds someone's work.
+- First land by the authorized integrator (add `--integration-owner` in team mode): `gate land --init`, as soon as something works. Don't ask if the person gave this project the place and it's empty (only Roblox's defaults); ask if it holds someone's work.
 - If `ServerStorage.AgentTools` is missing (needed only for live world edits; not in a place that retires Coord from the start: set `"coordRetired": true` beside `"world"` in its project file instead and build every world change as units), create `Coord` and `LintGeometry` from this skill's `scripts/AgentCoord.luau` and `scripts/LintGeometry.luau` as ModuleScripts in the shared place (paste the sources; HTTP to localhost is blocked). Set the `SharedPaths` attribute on `AgentTools` if the place's shared world paths differ from Coord's defaults.
 - **Updating Coord while agents run:** create the new version beside it as `AgentTools.CoordNext`, test it, then in one `execute_luau` destroy `Coord` and rename `CoordNext` to `Coord`. Claims live in `AgentTools.Claims`, so they survive the swap.

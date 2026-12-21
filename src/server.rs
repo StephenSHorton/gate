@@ -1240,6 +1240,7 @@ struct PushRequest {
 
 /// `land` of a push request: who lands what, and how the provenance check runs.
 struct LandPush {
+    integration_owner: bool,
     repo_id: String,
     sha: String,
     branch: String,
@@ -1363,6 +1364,7 @@ fn land_push(v: Option<&Value>) -> Result<Option<LandPush>, (u16, Value)> {
         return Err(refuse(400, "bad push: land needs a repoId and a full commit sha"));
     }
     Ok(Some(LandPush {
+        integration_owner: l.get("integrationOwner").and_then(Value::as_bool).unwrap_or(false),
         repo_id,
         sha,
         branch: Some(s("branch")).filter(|b| !b.is_empty()).unwrap_or_else(|| "main".into()),
@@ -1839,7 +1841,11 @@ fn pick_route(view: &PushView, req: &PushRequest) -> Result<Route, (u16, Value)>
             let served = view.served.iter().filter(|s| s.places.contains(&place) && s.project != dest.project);
             for path in std::iter::once(&dest.project).chain(served.map(|s| &s.project)) {
                 let policy = crate::project::DeliveryPolicy::read(path).map_err(|e| refuse(400, e))?;
-                if let Err(error) = policy.check_shared(req.land.as_ref().map(|l| l.branch.as_str())) {
+                let check = match &req.land {
+                    Some(l) => policy.check_land(&l.branch, l.integration_owner),
+                    None => policy.check_shared(None),
+                };
+                if let Err(error) = check {
                     return Err((409, json!({"error": error, "deliveryPolicy": true})));
                 }
             }

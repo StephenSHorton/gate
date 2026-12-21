@@ -2417,3 +2417,47 @@ fn land_partial_and_force_dont_override_a_stale_unit() {
     }
     assert_eq!(landed(&repo), None);
 }
+
+#[test]
+fn workflow_offline_reports_choice_and_rejects_invalid_settings() {
+    for (config, mode, can_land) in [
+        (json!({}), "unset", Value::Null),
+        (json!({"workflow":"solo"}), "solo", json!(true)),
+        (json!({"workflow":"team","landBranch":"dev"}), "team", json!(false)),
+    ] {
+        let repo = project_repo(json!({"gate": config}));
+        let out = gate_cmd(&repo, &["workflow","--json"]).output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{v}");
+        assert_eq!(v["workflow"], mode);
+        assert_eq!(v["agentCanLand"], can_land);
+        assert_eq!(v["currentBranch"], "main");
+        assert_eq!(v["landBranch"], if mode == "team" { "dev" } else { "main" });
+        assert_eq!(v["requireCopy"], mode != "unset");
+        assert_eq!(v["registeredCopies"], json!([]));
+    }
+    for config in [json!({"workflow":"teams"}), json!({"workflow":"team","requireCopy":false})] {
+        let repo = project_repo(json!({"gate":config}));
+        assert!(!gate_cmd(&repo, &["workflow","--json"]).output().unwrap().status.success());
+    }
+}
+
+#[test]
+fn workflow_team_requires_owner_and_pinned_branch_while_solo_can_land() {
+    for mode in ["team","solo"] {
+        let repo = project_repo(json!({"gate":{"workflow":mode}}));
+        let r = rig(repo.clone());
+        assert_eq!(gate_json(&r, &repo, &["push","--shared","--force"]).0, 2);
+        let mut args = vec!["land","--init"];
+        if mode == "team" {
+            let (code,v,_) = gate_json(&r, &repo, &["land","--force","--init"]);
+            assert_eq!(code, 2, "{v}");
+            assert!(v["error"].as_str().unwrap().contains("--integration-owner"));
+            assert_eq!(gate_json(&r, &repo, &["land","--branch","other","--integration-owner"]).0, 2);
+            args.push("--integration-owner");
+        }
+        assert_eq!(r.jobs.load(Ordering::SeqCst), 0);
+        let (code,v,_) = gate_json(&r, &repo, &args);
+        assert_eq!(code, 0, "{v}");
+    }
+}
