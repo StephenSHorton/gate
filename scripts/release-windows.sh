@@ -81,6 +81,13 @@ check_font_notices() {
   done
 }
 
+# Stops when the checkout changed a file's line endings from what the commit holds. $1 = source checkout.
+check_line_endings() {
+  local changed
+  changed="$(git -C "$1" ls-files --eol | awk '$1 == "i/lf" && $2 != "w/lf"')"
+  [[ -z "$changed" ]] || { printf 'error: the checkout changed line endings; the zip would not hold the bytes of the commit:\n%s\n' "$(head -n 10 <<<"$changed")" >&2; exit 1; }
+}
+
 ref=""
 upload=0
 force=0
@@ -120,7 +127,10 @@ wt="$work/src"
 cleanup() { git -C "$repo_root" worktree remove --force "$wt" >/dev/null 2>&1 || true; rm -rf "$work"; }
 trap cleanup EXIT
 
-git worktree add --quiet --detach "$wt" "$commit"
+# The commit's exact bytes: gate.exe embeds the skill and the Studio plugin, and Git for
+# Windows' default core.autocrlf=true would check them out (and so ship them) with CRLF.
+git -c core.autocrlf=false -c core.eol=lf worktree add --quiet --detach "$wt" "$commit"
+check_line_endings "$wt"
 
 [[ -f "$wt/viewer/Cargo.toml" ]] || { echo "error: $ref has no viewer/ (gate-view); this script builds releases from viewer phase 1 on" >&2; exit 1; }
 [[ -f "$wt/about.toml" && -f "$wt/about.hbs" ]] || { echo "error: $ref has no about.toml/about.hbs (cargo-about's licence policy and template)" >&2; exit 1; }
