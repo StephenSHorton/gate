@@ -897,14 +897,21 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     if force {
         let over_edits = stamp.is_none_or(|s| s.fp != live_fp) || !refs_moved.is_empty();
         let refs_same = live.refs.as_ref().is_some_and(|l| sorted(l.clone()) == sorted(o.refs.clone()));
-        if lt.same_content(ours) && refs_moved.is_empty() && !over_edits && refs_same {
+        // A new file on main may deliberately move a part by less than the settle tolerance.
+        // For the same file, Studio's attach can itself change the stamped fingerprint.
+        let matches = if stamp.is_some_and(|s| o.blob.as_deref() == Some(s.blob.as_str())) {
+            same_but_attached(ours, &lt)
+        } else {
+            !over_edits && lt.same_content(ours)
+        };
+        if matches && refs_moved.is_empty() && refs_same {
             return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![], settled: lt.content_fp(), live: vec![] });
         }
         return Ok(Decision::Replace { expect_fp, over_edits });
     }
     let Some(stamp) = stamp else {
-        // live against main's file: an assembly CFrame Studio settled a hair away is no difference
-        if lt.same_content_settled(ours) {
+        // live against main's file: allow the same settling and attachment as land read-back
+        if same_but_attached(ours, &lt) {
             return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![], settled: lt.content_fp(), live: vec![] });
         }
         let list = texts(&changes(&ours.pruned(), &lt.pruned()));

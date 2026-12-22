@@ -148,10 +148,10 @@ pub fn kept_edit(live: &[String], old: Option<&[u8]>, new: &[u8]) -> bool {
 }
 
 /// Whether the branch's file `old` already holds the unit `new` reads as: the same bytes, or only
-/// what Studio itself moved (a settled CFrame, its caches, the order of siblings after the place
+/// what Studio itself moved (an accessory attach, a settled CFrame, its caches, the order of siblings after the place
 /// was opened again) differs, which is nobody's edit.
 pub fn same(old: &[u8], new: &[u8]) -> bool {
-    old == new || matches!((Tree::read(old), Tree::read(new)), (Ok(a), Ok(b)) if a.same_content_any_order(&b))
+    old == new || matches!((Tree::read(old), Tree::read(new)), (Ok(a), Ok(b)) if super::accessory::same_but_attached_any_order(&a, &b))
 }
 
 /// The unit's file in the mirror repo.
