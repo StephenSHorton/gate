@@ -2920,7 +2920,7 @@ fn land(a: &LandArgs) {
     if inventory.is_some_and(|v| v.as_object().is_none_or(|o| o.len() != stamps.len())) {
         land_end(jm, out, 2, Some("unverifiable landed unit inventory; refusing to discard unreadable stamps"), started);
     }
-    let retirement_place = gate::world::retire::Place { port: a.port, place };
+    let retirement_place = gate::world::retire::Place { port: a.port, place, repo: &repo };
     let mut retirements = if a.code_only { vec![] } else {
         retirement_place.plan(&stamps, &units, &a.preserve_unit, &a.remove_unit)
             .unwrap_or_else(|e| land_end(jm, out.clone(), 2, Some(&e), started))

@@ -1373,7 +1373,7 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         r["retirement"] = json!(true);
         r["identity"] = json!(format!("{root:?}"));
         r["warnings"] = json!([]);
-        r["safe"] = json!(marked.len() == 1);
+        r["isolated"] = json!(marked.len() == 1 && u["referenceProperties"]["Sound"].is_array());
     }
     if shared && kind == "apply" && u["retire"] == true {
         let old = root.unwrap();
@@ -9198,4 +9198,51 @@ fn retirement_racing_edit_withholds_delivery_and_keeps_stamp() {
     assert_eq!(row["outcome"], "unresolved");
     assert_eq!(record(&l.attrs)["world"]["units"], before);
     assert_eq!(l.shared.lock().unwrap().unit_root("shelf").len(), 1);
+}
+
+#[test]
+fn retirement_protects_merged_edits_without_a_valid_mirror() {
+    let l = omitted_shelf("retire-merged");
+    let mut rec = record(&l.attrs);
+    let stamp = &mut rec["world"]["units"]["shelf"];
+    let git_file = gate::land::git_bytes(&l.repo, &["cat-file", "blob", stamp["blob"].as_str().unwrap()]).unwrap();
+    let fingerprint = |bytes: &[u8]| gate::world::tree::Tree::read(bytes).unwrap().fingerprint();
+    let edited = {
+        let mut p = l.shared.lock().unwrap();
+        p.set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(7, 8, 9)));
+        p.unit_bytes("shelf")
+    };
+    // A merge stamped the result with the person's colour, while the Git file lacks it.
+    stamp["fp"] = json!(fingerprint(&edited));
+    assert_ne!(stamp["fp"], fingerprint(&git_file));
+    rec["world"].as_object_mut().unwrap().remove("mirror");
+    let install = |rec: &Value| {
+        let mut attrs = l.attrs.lock().unwrap();
+        let (_, text) = attrs.iter_mut().find(|(k, _)| k.starts_with("GateLanded_")).unwrap();
+        *text = rec.to_string();
+    };
+    install(&rec);
+    let check = |args: &[&str], status: &str| {
+        let before = l.record_text();
+        let (code, v, _) = land(&l.r, &l.repo, "PC-A", args);
+        let row = &v["world"]["retirements"][0];
+        println!("{} {row}", v["state"]);
+        assert_eq!(code, 2, "{v}");
+        assert_eq!(v["state"], "refused");
+        assert_eq!(row["status"], status);
+        assert_eq!(row["outcome"], "unresolved");
+        assert_eq!(l.record_text(), before);
+        assert_eq!(l.shared.lock().unwrap().unit_bytes("shelf"), edited);
+    };
+    check(&["--dry-run", "--remove-unit", "shelf"], "edited");
+    check(&["--remove-unit", "shelf"], "edited");
+    rec["world"]["units"]["shelf"]["blob"] = json!("0".repeat(40));
+    install(&rec);
+    check(&["--remove-unit", "shelf"], "unverifiable");
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &["--preserve-unit", "shelf"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["world"]["retirements"][0]["outcome"], "preserved");
+    assert_eq!(l.shared.lock().unwrap().unit_bytes("shelf"), edited);
+    assert!(record(&l.attrs)["world"]["units"]["shelf"].is_null());
+    println!("Verified refusal kept the stamp and edited bytes. Explicit preservation released only the stamp.");
 }

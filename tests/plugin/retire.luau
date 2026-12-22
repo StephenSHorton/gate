@@ -22,7 +22,7 @@ do
 	local lease = { name = "GateLandLease_abc", landId = "retire", record = encodeJson({world={units={shelf={path="Workspace.Shelf"}}}}) }
 	SS:SetAttribute("GateLanded_abc", lease.record)
 	local function read()
-		local u = { id="shelf", path="Workspace.Shelf", retirement=true, checkRemoval=true }
+		local u = { id="shelf", path="Workspace.Shelf", retirement=true, checkRemoval=true, referenceProperties=referenceProperties }
 		return runWorld("s", 1, {kind="read", shared=true, live={}, units={u}})[1]
 	end
 	local function remove(r)
@@ -30,7 +30,7 @@ do
 		return runWorld("s", 2, {kind="apply", shared=true, lease=lease, units={u}})[1]
 	end
 	local r = read()
-	check(r.safe and r.identity and unit.Parent == WS, "safe read " .. tostring(r.error or r.blocked))
+	check(r.isolated and r.identity and unit.Parent == WS, "safe read " .. tostring(r.error or r.blocked))
 	check(remove(r).error and unit.Parent == WS, "no lease")
 	SS:SetAttribute(lease.name, encodeJson({landId="retire", ["until"]=1e12}))
 	r = read()

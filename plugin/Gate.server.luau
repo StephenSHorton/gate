@@ -4561,7 +4561,7 @@ function RefWalk.identity(root: Instance): string
 	return RefWalk.identities[root]
 end
 
-function RefWalk.blockRemoval(root: Instance, u: any, walk: any): string?
+function RefWalk.blockRemoval(root: Instance, u: any, properties: any): string?
 	if findUnit(u, false) ~= root or resolveUnitPath(u.path) ~= root or pathOf(root) ~= u.path
 		or root.Parent == game or not RefWalk.inPlace(root) or not gidOf(root) then
 		return "ambiguous, moved or unmarked root"
@@ -4589,9 +4589,24 @@ function RefWalk.blockRemoval(root: Instance, u: any, walk: any): string?
 	if #outsideRefs(root, insts, warnings) > 0 or #outsideJoints(root, insts, warnings) > 0 or #warnings > 0 then
 		return "references or joints leave the unit"
 	end
-	for _, x in RefWalk.find(walk, targets) do
-		if not targets[x.holder] then
-			return "another instance points into the unit"
+	-- Retirement alone uses Gate's reflected class inventory. Read current holders
+	-- without yielding. An unknown class or a failed read cannot prove isolation.
+	local function check(holder: Instance)
+		local names = properties[holder.ClassName]
+		assert(type(names) == "table", "unknown reference properties for " .. holder.ClassName)
+		for _, name in names do
+			local target = RefWalk.read(holder, name)
+			if target ~= nil and (targets[holder] == true) ~= (targets[target] == true) then
+				error(holder.ClassName .. "." .. name .. " crosses the unit boundary", 0)
+			end
+		end
+	end
+	for _, service in game:GetChildren() do
+		if RefWalk.IN[service.ClassName] then
+			check(service)
+			for _, holder in service:GetDescendants() do
+				check(holder)
+			end
 		end
 	end
 	return nil
@@ -4603,11 +4618,10 @@ function RefWalk.retire(forSession: string, u: any, st: any): any
 	local root = findUnit(u, false)
 	assert(root and candidate and candidate.session == forSession and candidate.id == u.id
 		and candidate.identity == u.identity and RefWalk.identity(root) == u.identity, "retirement identity changed")
-	st.refs.walk = st.refs.walk or RefWalk.open(forSession)
 	local now = serializeSettled(root)
 	assert(buffer.tostring(now) == candidate.bytes and fingerprint(now) == u.expectFp, "unit changed before removal")
 	-- No yield from the last serialization through the identity, references and lease checks.
-	local blocked = RefWalk.blockRemoval(root, u, st.refs.walk)
+	local blocked = RefWalk.blockRemoval(root, u, candidate.properties)
 	assert(not blocked, blocked or "unsafe removal")
 	RefWalk.connected(forSession)
 	assert(not landLeaseLost(st.lease), "lost retirement lease")
@@ -4677,9 +4691,9 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 			assert(resolveUnitPath(u.path) == root and gidOf(root), "ambiguous or moved retirement root")
 			r.identity = RefWalk.identity(root)
 			if u.checkRemoval then
-				st.refs.walk = st.refs.walk or RefWalk.open(forSession)
-				r.blocked = RefWalk.blockRemoval(root, u, st.refs.walk)
-				r.safe = r.blocked == nil
+				local ok, reason = pcall(RefWalk.blockRemoval, root, u, u.referenceProperties)
+				r.blocked = if ok then reason else cleanMessage(reason)
+				r.isolated = ok and reason == nil
 			end
 		end
 	end
@@ -5010,8 +5024,8 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		r.overBudget = { bytes = buffer.len(b), limit = budget.bytes }
 		return
 	end
-	if r.retirement and r.safe then
-		RefWalk.candidate = { session = forSession, id = u.id, identity = r.identity, bytes = buffer.tostring(b) }
+	if r.retirement and r.isolated then
+		RefWalk.candidate = { properties = u.referenceProperties, session = forSession, id = u.id, identity = r.identity, bytes = buffer.tostring(b) }
 	end
 	upload(forSession, job, u.id, b)
 	local fp = fingerprint(b)

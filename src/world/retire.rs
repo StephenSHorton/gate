@@ -3,6 +3,7 @@ use super::cli::{fetch_blob, result_for, results, run_job};
 use super::files::{split_path, valid_unit_id, OutRef};
 use super::land::{LandUnit, Stamp, Stamps};
 use super::tree::Tree;
+use crate::land::{git_bytes, is_sha, Repo};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -18,12 +19,34 @@ pub struct Retirement {
     identity: String,
 }
 
-pub struct Place {
+pub struct Place<'a> {
+    pub repo: &'a Repo,
     pub port: u16,
     pub place: u64,
 }
 
-impl Place {
+impl Place<'_> {
+    // The live stamp describes the merge result, which may include Studio edits.
+    // Read the original object locally on both checks, even without mirror metadata.
+    fn git_fingerprint(&self, id: &str, stamp: &Stamp) -> Option<String> {
+        if !is_sha(&stamp.blob) {
+            return None;
+        }
+        let bytes = git_bytes(
+            &self.repo.here,
+            &[
+                "--no-replace-objects",
+                "--no-lazy-fetch",
+                "cat-file",
+                "blob",
+                &stamp.blob,
+            ],
+        )
+        .ok()?;
+        let original = Tree::read(&bytes).ok()?;
+        (original.unit_id().as_deref() == Some(id)).then(|| original.fingerprint())
+    }
+
     fn job(&self, kind: &str, unit: Value, lease: &Value) -> Result<(u64, Value), String> {
         let mut body = json!({"place":self.place,"shared":true,"gate":env!("CARGO_PKG_VERSION"),
             "kind":kind,"units":[unit]});
@@ -47,11 +70,11 @@ impl Place {
         stamp: &Stamp,
         removing: bool,
     ) -> Result<(&'static str, String, Value), String> {
-        let (job, r) = self.job(
-            "read",
-            json!({"id":id,"path":stamp.path,"retirement":true,"checkRemoval":removing}),
-            &Value::Null,
-        )?;
+        let mut unit = json!({"id":id,"path":stamp.path,"retirement":true,"checkRemoval":removing});
+        if removing {
+            unit["referenceProperties"] = json!(reference_properties());
+        }
+        let (job, r) = self.job("read", unit, &Value::Null)?;
         if r["retirement"] != true {
             return Err("update the Gate plugin to verify retirements".into());
         }
@@ -82,10 +105,18 @@ impl Place {
         if !joints.is_empty() {
             return Err("cannot verify joints crossing the unit boundary".into());
         }
-        let status = if tree.fingerprint() == stamp.fp && &refs == base {
-            "unchanged"
-        } else {
-            "edited"
+        let live = tree.fingerprint();
+        let status = match self.git_fingerprint(id, stamp) {
+            None => "unverifiable",
+            Some(original)
+                if live == original
+                    && live == stamp.fp
+                    && &refs == base
+                    && stamp.live.is_empty() =>
+            {
+                "unchanged"
+            }
+            Some(_) => "edited",
         };
         Ok((status, identity, r))
     }
@@ -132,11 +163,17 @@ impl Place {
                     Ok((status, identity, r)) => {
                         row.status = status;
                         row.identity = identity;
-                        let safe = status == "unchanged" && s.live.is_empty() && r["safe"] == true;
-                        if status == "missing" || decision == Some("preserve") || (removing && safe) {
+                        let safe = status == "unchanged" && r["isolated"] == true;
+                        if status == "missing" || decision == Some("preserve") || (removing && safe)
+                        {
                             row.outcome = "planned";
                         } else {
-                            row.reason = Some(if removing {
+                            row.reason = Some(if status == "unverifiable" {
+                                format!("cannot verify the stamped Git file; use --preserve-unit {id} to keep the root")
+                            } else if removing && status == "edited" {
+                                "live content differs from the stamped Git file or landed state"
+                                    .into()
+                            } else if removing {
                                 r["blocked"]
                                     .as_str()
                                     .unwrap_or("edited or unsafe to remove")
@@ -160,7 +197,7 @@ impl Place {
             return Err("root identity changed during land".into());
         }
         if removing {
-            if status != "unchanged" || r["safe"] != true || !r["fp"].is_string() {
+            if status != "unchanged" || r["isolated"] != true || !r["fp"].is_string() {
                 return Err("root changed or removal is no longer safe".into());
             }
             let (_, result) = self.job(
@@ -182,4 +219,37 @@ impl Place {
         }
         Ok(())
     }
+}
+
+/// Reference properties declared on each known class, including inherited ones.
+/// Empty lists distinguish known classes without references from unknown classes.
+pub fn reference_properties() -> std::collections::BTreeMap<&'static str, Vec<&'static str>> {
+    use rbx_dom_weak::types::VariantType;
+    use rbx_reflection::{DataType, PropertyKind, PropertySerialization, Scriptability};
+    let db = super::tree::db();
+    db.classes
+        .values()
+        .map(|class| {
+            let mut props = Vec::new();
+            for parent in db.superclasses_iter(class) {
+                for prop in parent.properties.values() {
+                    if matches!(prop.data_type, DataType::Value(VariantType::Ref))
+                        && matches!(prop.kind, PropertyKind::Canonical { .. })
+                        && !(matches!(
+                            prop.kind,
+                            PropertyKind::Canonical {
+                                serialization: PropertySerialization::DoesNotSerialize
+                            }
+                        ) && matches!(prop.scriptability, Scriptability::None))
+                        && prop.name != "Parent"
+                    {
+                        props.push(prop.name);
+                    }
+                }
+            }
+            props.sort_unstable();
+            props.dedup();
+            (class.name, props)
+        })
+        .collect()
 }
