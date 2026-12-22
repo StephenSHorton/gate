@@ -1366,6 +1366,24 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
     let marked = p.unit_root(id);
     let mut r = json!({"unit": id});
     let mut root = marked.first().copied();
+    if shared && kind == "read" && u["retirement"] == true {
+        if root.is_none() && resolve_path(&p.dom, path).is_none() {
+            return json!({"unit":id,"found":false,"retirement":true});
+        }
+        r["retirement"] = json!(true);
+        r["identity"] = json!(format!("{root:?}"));
+        r["warnings"] = json!([]);
+        r["isolated"] = json!(marked.len() == 1 && u["referenceProperties"]["Sound"].is_array());
+    }
+    if shared && kind == "apply" && u["retire"] == true {
+        let old = root.unwrap();
+        if u["identity"] != format!("{root:?}") || u["expectFp"] != fingerprint(&serialize(&p.dom, old)) {
+            return json!({"unit":id,"error":"root changed before removal"});
+        }
+        assert!(cx.lease["record"].is_string());
+        p.dom.destroy(old);
+        return json!({"unit":id,"removed":true});
+    }
     if shared && kind == "read" && cx.live.is_some() && u["byPath"] == true {
         // as the plugin: a live read of any subtree, marked or not, never marked by it
         root = resolve_path(&p.dom, path);
@@ -9083,4 +9101,148 @@ fn land_allow_stale_lands_it_and_lists_it() {
     assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
     assert!(units(&v)[0].get("built").is_none(), "{v}");
     assert_eq!(std::fs::read(&rec).unwrap(), before, "a pull from the shared place isn't a build");
+}
+
+fn omitted_shelf(name: &str) -> Landed {
+    // A plain folder with a part, no generated content or external references.
+    let home = temp_home(name);
+    let (repo, project) = land_repo(&home, "repo");
+    register(&Copies::new(&home.join(".gate")), "a", Some(&repo));
+    let r = start(&home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = copy.lock().unwrap();
+        let ws = p.at("Workspace");
+        let shelf = p.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Shelf"));
+        p.dom.insert(shelf, InstanceBuilder::new("Part").with_name("Sign"));
+    }
+    let pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Shelf"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "shelf"]);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    let attrs: Attrs = Arc::default();
+    let ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!(code, 0, "{v}");
+    let l = Landed { repo, r, shared, attrs, copy, _pa: pa, _ps: ps };
+    std::fs::write(l.repo.join("world/units.json"), "[]").unwrap();
+    git(&l.repo, &["commit", "-qam", "omit shelf"]);
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &["--code-only"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(record(&l.attrs)["world"]["units"]["shelf"].is_object());
+    l
+}
+
+#[test]
+fn omitted_unit_blocks_empty_plan_and_preserves_edits() {
+    let l = omitted_shelf("retire-preserve");
+    let before = l.record_text();
+    let run = |args: &[&str], expected| {
+        let (code, v, _) = land(&l.r, &l.repo, "PC-A", args);
+        assert_eq!(code, expected, "{v}");
+        let row = &v["world"]["retirements"][0];
+        println!("{} {}", v["state"], row);
+        assert_eq!(row["unit"], "shelf", "{v}");
+        row.clone()
+    };
+    assert_eq!(run(&["--dry-run"], 2)["status"], "unchanged");
+    assert_eq!(l.record_text(), before);
+    assert_eq!(run(&["--partial","--force"], 2)["outcome"], "unresolved");
+    let root = l.shared.lock().unwrap().at("Workspace.Shelf");
+    l.shared.lock().unwrap().dom.get_by_ref_mut(root).unwrap().name = "Moved".into();
+    assert_eq!(run(&["--dry-run","--remove-unit","shelf"], 2)["status"], "unverifiable");
+    l.shared.lock().unwrap().dom.get_by_ref_mut(root).unwrap().name = "Shelf".into();
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10,20,30)));
+    let edited = l.shared.lock().unwrap().unit_bytes("shelf");
+    assert_eq!(run(&["--remove-unit","shelf"], 2)["status"], "edited");
+    assert_eq!(l.record_text(), before);
+    assert_eq!(run(&["--preserve-unit","shelf"], 0)["outcome"], "preserved");
+    assert_eq!(l.shared.lock().unwrap().unit_bytes("shelf"), edited);
+    assert!(record(&l.attrs)["world"]["units"]["shelf"].is_null());
+}
+
+#[test]
+fn omitted_unit_verifies_removal_and_missing_root() {
+    for remove in [true,false] {
+        let l = omitted_shelf(if remove {"retire-remove"} else {"retire-missing"});
+        let args: &[&str] = if remove { &["--remove-unit","shelf"] } else {
+            let mut p = l.shared.lock().unwrap();
+            let old = p.at("Workspace.Shelf");
+            p.dom.destroy(old);
+            &[]
+        };
+        let (code,v,_) = land(&l.r,&l.repo,"PC-A",args);
+        assert_eq!(code,0,"{v}");
+        let row = &v["world"]["retirements"][0];
+        println!("{row}");
+        assert_eq!(row["outcome"], if remove {"removed"} else {"missing"});
+        assert!(l.shared.lock().unwrap().unit_root("shelf").is_empty());
+        assert!(record(&l.attrs)["world"]["units"]["shelf"].is_null());
+    }
+}
+
+#[test]
+fn retirement_racing_edit_withholds_delivery_and_keeps_stamp() {
+    let l = omitted_shelf("retire-race");
+    let before = record(&l.attrs)["world"]["units"].clone();
+    l.shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| {
+        p.set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(8, 9, 10)));
+    }));
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &["--remove-unit", "shelf"]);
+    assert_ne!(code, 0, "{v}");
+    assert_eq!(v["state"], "incomplete", "{v}");
+    let row = &v["world"]["retirements"][0];
+    println!("{} {row}", v["state"]);
+    assert_eq!(row["outcome"], "unresolved");
+    assert_eq!(record(&l.attrs)["world"]["units"], before);
+    assert_eq!(l.shared.lock().unwrap().unit_root("shelf").len(), 1);
+}
+
+#[test]
+fn retirement_protects_merged_edits_without_a_valid_mirror() {
+    let l = omitted_shelf("retire-merged");
+    let mut rec = record(&l.attrs);
+    let stamp = &mut rec["world"]["units"]["shelf"];
+    let git_file = gate::land::git_bytes(&l.repo, &["cat-file", "blob", stamp["blob"].as_str().unwrap()]).unwrap();
+    let fingerprint = |bytes: &[u8]| gate::world::tree::Tree::read(bytes).unwrap().fingerprint();
+    let edited = {
+        let mut p = l.shared.lock().unwrap();
+        p.set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(7, 8, 9)));
+        p.unit_bytes("shelf")
+    };
+    // A merge stamped the result with the person's colour, while the Git file lacks it.
+    stamp["fp"] = json!(fingerprint(&edited));
+    assert_ne!(stamp["fp"], fingerprint(&git_file));
+    rec["world"].as_object_mut().unwrap().remove("mirror");
+    let install = |rec: &Value| {
+        let mut attrs = l.attrs.lock().unwrap();
+        let (_, text) = attrs.iter_mut().find(|(k, _)| k.starts_with("GateLanded_")).unwrap();
+        *text = rec.to_string();
+    };
+    install(&rec);
+    let check = |args: &[&str], status: &str| {
+        let before = l.record_text();
+        let (code, v, _) = land(&l.r, &l.repo, "PC-A", args);
+        let row = &v["world"]["retirements"][0];
+        println!("{} {row}", v["state"]);
+        assert_eq!(code, 2, "{v}");
+        assert_eq!(v["state"], "refused");
+        assert_eq!(row["status"], status);
+        assert_eq!(row["outcome"], "unresolved");
+        assert_eq!(l.record_text(), before);
+        assert_eq!(l.shared.lock().unwrap().unit_bytes("shelf"), edited);
+    };
+    check(&["--dry-run", "--remove-unit", "shelf"], "edited");
+    check(&["--remove-unit", "shelf"], "edited");
+    rec["world"]["units"]["shelf"]["blob"] = json!("0".repeat(40));
+    install(&rec);
+    check(&["--remove-unit", "shelf"], "unverifiable");
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &["--preserve-unit", "shelf"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["world"]["retirements"][0]["outcome"], "preserved");
+    assert_eq!(l.shared.lock().unwrap().unit_bytes("shelf"), edited);
+    assert!(record(&l.attrs)["world"]["units"]["shelf"].is_null());
+    println!("Verified refusal kept the stamp and edited bytes. Explicit preservation released only the stamp.");
 }

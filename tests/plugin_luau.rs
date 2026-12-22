@@ -297,3 +297,27 @@ fn plugin_copy_jobs_refuse_while_playing() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/play_guard.luau")).unwrap();
     run(&body, "play_guard");
 }
+
+fn retirement_fixture(body: &str, name: &str) {
+    let mut fixture = String::from("local referenceProperties = {\n");
+    for (class, props) in gate::world::retire::reference_properties() {
+        fixture.push_str(&format!("[{class:?}] = {{"));
+        for prop in props {
+            fixture.push_str(&format!("{prop:?},"));
+        }
+        fixture.push_str("},\n");
+    }
+    fixture.push_str("}\nCLASS_PROPS.Terrain.AssemblyRootPart = NONE\n");
+    fixture.push_str(body);
+    run(&fixture, name);
+}
+
+#[test]
+fn plugin_retirement_rechecks_identity_edits_references_and_lease() {
+    retirement_fixture(include_str!("plugin/retire.luau"), "retire");
+}
+
+#[test]
+fn plugin_retirement_protects_sound_group_and_refuses_failed_reads() {
+    retirement_fixture(include_str!("plugin/retire_sound.luau"), "retire-sound");
+}

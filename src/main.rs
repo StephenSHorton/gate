@@ -220,6 +220,12 @@ enum Cmd {
         /// with commas.
         #[arg(long, value_delimiter = ',', value_name = "UNIT/GID.PROP")]
         take_ours: Vec<String>,
+        /// Leave an omitted landed unit in Studio and stop managing it. Repeat per unit.
+        #[arg(long, value_name = "ID", conflicts_with = "code_only")]
+        preserve_unit: Vec<String>,
+        /// Remove an omitted, unchanged landed unit after verification. Only with explicit consent.
+        #[arg(long, value_name = "ID", conflicts_with = "code_only")]
+        remove_unit: Vec<String>,
         /// Land only the code: leave every world unit and terrain box as it is (and its stamp).
         #[arg(long)]
         code_only: bool,
@@ -1313,13 +1319,13 @@ fn main() {
             let to = PushTo { place, shared, copy };
             push(port, &project, &to, dry_run, json, adopt, force)
         }
-        Cmd::Land { project, place, branch, integration_owner, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, allow_stale, take_values, json, port } => {
+        Cmd::Land { project, place, branch, integration_owner, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, preserve_unit, remove_unit, code_only, allow_stale, take_values, json, port } => {
             let project = project_or_default(project, json);
             IN_LAND.store(true, std::sync::atomic::Ordering::Relaxed);
             let policy = gate::project::DeliveryPolicy::read(&project).unwrap_or_else(|e| finish_err(json, 1, e));
             let branch = branch.or(policy.land_branch.clone()).unwrap_or_else(|| "main".into());
             policy.check_land(&branch, integration_owner).unwrap_or_else(|e| finish_err(json, 2, e));
-            land(&LandArgs { project, place, branch, integration_owner, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, allow_stale, take_values, json, port })
+            land(&LandArgs { project, place, branch, integration_owner, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, preserve_unit, remove_unit, code_only, allow_stale, take_values, json, port })
         }
         Cmd::Test { paths, test_name_pattern, project, timeout, wait, copy, sound, force, tier, workers, file_timeout, then_studio, strict, json, port } => {
             let timeout = Duration::from_secs(timeout.max(1));
@@ -2430,6 +2436,8 @@ struct LandArgs {
     replace: Option<Vec<String>>,
     take_ours: Vec<String>,
     code_only: bool,
+    preserve_unit: Vec<String>,
+    remove_unit: Vec<String>,
     /// `--allow-stale`: built units of this place that land although stale or never built.
     allow_stale: Vec<String>,
     take_values: bool,
@@ -2923,7 +2931,22 @@ fn land(a: &LandArgs) {
     let read_rec = raw_record.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok());
     let terrain_stamps = terrain_land::stamps_of(read_rec.as_ref());
     let terrain_pending = terrain_land::pending(tip.as_ref(), &terrain_stamps, &replace);
-    let nothing_waits = pending.is_empty() && terrain_pending.is_empty();
+    let inventory = read_rec.as_ref().and_then(|r| r.pointer("/world/units"));
+    if inventory.is_some_and(|v| v.as_object().is_none_or(|o| o.len() != stamps.len())) {
+        land_end(jm, out, 2, Some("unverifiable landed unit inventory; refusing to discard unreadable stamps"), started);
+    }
+    let retirement_place = gate::world::retire::Place { port: a.port, place, repo: &repo };
+    let mut retirements = if a.code_only { vec![] } else {
+        retirement_place.plan(&stamps, &units, &a.preserve_unit, &a.remove_unit)
+            .unwrap_or_else(|e| land_end(jm, out.clone(), 2, Some(&e), started))
+    };
+    for row in &mut retirements {
+        if row.decision == Some("remove") && (record_project.as_deref() != Some(&rel_s) || !repo.descends(&stamps[&row.unit].sha, &main).unwrap_or(false)) {
+            row.outcome = "unresolved";
+            row.reason = Some("cannot verify the same project and landed history".into());
+        }
+    }
+    let nothing_waits = retirements.is_empty() && pending.is_empty() && terrain_pending.is_empty();
     if !pending.is_empty() && a.min_gate.is_none() {
         if let Some(w) = gate::world::land::min_gate_warning(place, min_gate.as_deref()) {
             warnings.push(w);
@@ -2943,6 +2966,7 @@ fn land(a: &LandArgs) {
         "owned": units.iter().filter(|o| o.decl.owned).map(|o| &o.decl.id).collect::<Vec<_>>(),
         "pending": pending.iter().map(|o| &o.decl.id).collect::<Vec<_>>(),
         "codeOnly": a.code_only,
+        "retirements": retirements,
         "units": [],
     });
     if let Some(t) = &tip {
@@ -2952,6 +2976,10 @@ fn land(a: &LandArgs) {
             "slotsPending": terrain_pending.slots,
             "boxes": [],
         });
+    }
+    if retirements.iter().any(|r| r.outcome == "unresolved") {
+        out["state"] = json!("refused");
+        land_end(jm, out, 2, Some("unresolved world retirements; nothing written. Review world.retirements before landing"), started);
     }
     let code_landed = previous.as_ref().is_some_and(|p| already_landed(p, &main, &verdict, record_project.as_deref(), &rel_s, a));
     // main's code is in the place already, but units or terrain wait: land just those.
@@ -3380,7 +3408,7 @@ fn land(a: &LandArgs) {
             world_err.get_or_insert(format!("{e} (under world.terrain: `unknown` boxes may have been written or not)"));
         }
     }
-    new_stamps.retain(|id, _| a.code_only || units.iter().any(|o| &o.decl.id == id));
+
     if a.dry_run && merged["wholeRefused"] == true {
         land_end(jm, merged, 2, Some("dry run: a land would refuse whole and write nothing because of what is listed under refused (see agents.md \"What to do about a refusal\" and \"Provenance\"); --partial would land the rest"), started);
     }
@@ -3418,6 +3446,25 @@ fn land(a: &LandArgs) {
             )
         });
         land_end(jm, merged, code, why.as_deref(), started);
+    }
+
+    if !retirements.is_empty() && world_code == 0 && world_err.is_none() {
+        let lease = json!({"name":lease_name,"landId":land_id,"record":raw_record});
+        for row in &mut retirements {
+            match renew().and_then(|_| retirement_place.finish(row, &stamps[&row.unit], &lease)) {
+                Ok(()) => { new_stamps.remove(&row.unit); }
+                Err(e) => {
+                    row.outcome = "unresolved";
+                    row.reason = Some(e);
+                    break;
+                }
+            }
+        }
+        merged["world"]["retirements"] = json!(retirements);
+    }
+    if retirements.iter().any(|r| matches!(r.outcome, "planned" | "unresolved")) {
+        merged["state"] = json!("incomplete");
+        world_err.get_or_insert("unverified retirements remain stamped; review world.retirements".into());
     }
 
     // 8. Record the land in the place (only while the lease is ours and the record is what we
@@ -3636,6 +3683,11 @@ fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Ins
     } else {
         if pushed {
             print!("{}", push_text(&out, started.elapsed()));
+        }
+        for r in out["world"]["retirements"].as_array().into_iter().flatten() {
+            println!("Retirement {} at {}: {}, {} [{}] {}", r["unit"].as_str().unwrap_or("?"), r["path"].as_str().unwrap_or("?"),
+                r["status"].as_str().unwrap_or("?"), r["decision"].as_str().unwrap_or("no decision"),
+                r["outcome"].as_str().unwrap_or("?"), r["reason"].as_str().unwrap_or(""));
         }
         if let Some(units) = out["world"]["units"].as_array().filter(|u| !u.is_empty()) {
             println!("World units:");
