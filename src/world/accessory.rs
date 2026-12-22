@@ -44,6 +44,11 @@ pub fn same_but_attached(now: &Tree, after: &Tree) -> bool {
     now.same_content_settled(after) || normalized(now, after).is_some_and(|(n, a, _)| n.same_content_settled(&a))
 }
 
+/// The mirror also ignores the order Studio reopened siblings in, even during an attach.
+pub(super) fn same_but_attached_any_order(old: &Tree, live: &Tree) -> bool {
+    old.same_content_any_order(live) || normalized(old, live).is_some_and(|(a, b, _)| a.same_content_any_order(&b))
+}
+
 /// What Studio's attach changed (empty when it attached nothing).
 pub fn attached(now: &Tree, after: &Tree) -> Attached {
     normalized(now, after).map(|(_, _, x)| x).unwrap_or_default()
@@ -53,6 +58,10 @@ pub fn attached(now: &Tree, after: &Tree) -> Attached {
 /// `after`, a joint both hold without its join properties, a joint Studio made fresh (no
 /// `GateId`) left out, and with it one it replaced. None when no accessory was attached.
 fn normalized(now: &Tree, after: &Tree) -> Option<(Tree, Tree, Attached)> {
+    // Most differing units have no accessory. Avoid cloning both trees for those.
+    if !after.nodes.iter().any(|node| node.name == "Handle") {
+        return None;
+    }
     let (nb, ab) = (now.by_gid(), after.by_gid());
     let (mut n, mut a) = (now.clone(), after.clone());
     let mut out = Attached::default();
@@ -275,6 +284,17 @@ mod tests {
         let mut out = vec![];
         rbx_binary::to_writer(&mut out, &dom, &[m]).unwrap();
         Tree::read(&out).unwrap()
+    }
+
+    #[test]
+    fn accessory_weld_settles_in_the_mirror_but_file_diffs_stay_exact() {
+        let before = character(&Char { joint: Joint::Weld { set: false }, ..PLAIN });
+        let attached = Char { joint: Joint::Weld { set: true }, on_head: true, ..PLAIN };
+        let live = character(&attached);
+        let nudged = character(&Char { handle_nudge: 2.5e-4, ..attached });
+        assert!(same_but_attached_any_order(&before, &nudged));
+        assert!(!same_but_attached_any_order(&before, &character(&Char { handle_color: 200, ..attached })));
+        assert!(crate::world::diff::changes(&live, &nudged).iter().any(|c| c["gid"] == "handle" && c["prop"] == "CFrame"));
     }
 
     #[test]

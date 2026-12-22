@@ -13,7 +13,7 @@ fn temp_root(tag: &str) -> PathBuf {
 
 /// Runs the built CLI with `home` as its home folder.
 fn gate(home: &PathBuf, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_gate")).args(args).env("USERPROFILE", home).env("HOME", home).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_gate")).args(args).env("CODEX_HOME", home.join("custom")).env("USERPROFILE", home).env("HOME", home).output().unwrap();
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into(), String::from_utf8_lossy(&out.stderr).into())
 }
 
@@ -75,4 +75,16 @@ fn skill_install_error_is_json() {
     assert_eq!(v["exitCode"], 1);
     assert!(v["error"].as_str().unwrap().contains("taken"), "{v}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn codex_skill_uses_codex_home() {
+    let home = temp_root("codex");
+    let (code, _, err) = gate(&home, &["skill", "install", "--codex"]);
+    assert_eq!(code, 0, "{err}");
+    let skill = std::fs::read_to_string(home.join("custom/skills/roblox-gate/SKILL.md")).unwrap();
+    assert!(skill.contains("gate workflow --json"));
+    assert!(!home.join(".claude").exists());
+    assert_eq!(gate(&home, &["skill", "install", "--codex", "--path", "unused"]).0, 2);
+    let _ = std::fs::remove_dir_all(home);
 }
