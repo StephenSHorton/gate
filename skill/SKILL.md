@@ -4,6 +4,13 @@ description: The one skill for Roblox Studio work (any card or task that uses St
 ---
 
 # Working on a gate place
+Run `gate workflow --json` in the intended worktree before starting and again before delivery. Use `--project <path>` for each project. Read the current setting every time, including when working without Hearth. Never change policy to unblock your task. If it changes or conflicts with your assignment, pause shared delivery and resolve it with the owner.
+
+- **team**. Use a feature branch, its own worktree and a private copy. Push the feature branch when authorized, open a pull request against `landBranch` and hand off the link, SHA and test results. Stop there. Never merge, land or use `--integration-owner` unless explicitly designated to integrate after review.
+- **solo**. Work and test in a private copy. The author handles authorized integration and landing from `landBranch`.
+- **unset**. Follow project instructions. If delivery ownership is unclear, ask before merging or landing. Never infer solo from a quiet workspace.
+
+Use `landBranch` wherever this guide says `main`. Check `registeredCopies` against `gate copy list` for the right place and live connection. Use `gate push --copy <id>`. Create a copy if missing. An offline registration alone cannot establish that Studio is connected.
 
 One Team Create place, the **shared place**, is where everything merges. You don't work in it. You work in:
 
@@ -17,7 +24,7 @@ Throughout this skill:
 - "you" is your session name
 - "the person" is whoever owns the place (Stephen on his PC)
 
-**Without Hearth** (you work alone, or a person runs their agents by hand): "your card" is a short task id you pick (`fix-door`), and blockers, questions and the hand-in go straight to the person. The Hearth steps (card threads, `hand_in`, `take_resource`, `p_machine`/`p_held`, the play lock) don't apply: finish by landing and `gate copy rm`, and don't play the shared place. Coord claims matter only for live edits in a shared place that has `ServerStorage.AgentTools` and hasn't retired Coord (`gate world coord`). "For the lead" applies when you start several agents yourself.
+**Without Hearth** (you work alone, or a person runs their agents by hand): "your card" is a short task id you pick (`fix-door`), and blockers, questions and the hand-in go straight to the person. The Hearth steps (card threads, `hand_in`, `take_resource`, `p_machine`/`p_held`, the play lock) don't apply: follow the workflow above, and don't play the shared place. Coord claims matter only for live edits in a shared place that has `ServerStorage.AgentTools` and hasn't retired Coord (`gate world coord`). "For the lead" applies when you start several agents yourself.
 
 This is the only Roblox skill. A place without gate (no project file with `servePlaceIds`) gets gate set up first ("Setting up a new place for gate"): ask the lead, and don't work in its Studio until then.
 
@@ -86,12 +93,12 @@ Edit in git, build, then:
 gate push --json
 ```
 
-A push delivers scripts, `$properties`/`$attributes`, meta files, `.txt`, `.json` and `.model.json` like Rojo; `.rbxm`/`.rbxmx` models are delivered whole and `.csv` as LocalizationTables (gate 1.1.0); files it lists in `skipped` don't reach Studio, so don't rely on them. A model refused as edited in Studio means someone changed it there: bring the edit into the file, or `--force` only with the person's yes. A model whose root or a script inside it is open in a script editor isn't replaced or deleted (`failed`: "... is open in an editor in Studio"; no flag overrides it): in your copy close it, in the shared place ask the person to, then push again. From a worktree with one copy, `gate push` goes into the copy (`target: "copy:<card>"`). It is the same compare-and-swap as a push into the shared place, so a push after an unchanged build plans nothing. In your copy nobody else edits, so a refusal there means you changed a script in the copy's Studio by hand: don't; push again with `--force` in **your copy only** (`gate push --copy <card> --force`), which is fine because the copy is yours.
+A push delivers scripts, `$properties`/`$attributes`, meta files, `.txt`, `.json` and `.model.json` like Rojo; `.rbxm`/`.rbxmx` models are delivered whole and `.csv` as LocalizationTables; files it lists in `skipped` don't reach Studio, so don't rely on them. A model refused as edited in Studio means someone changed it there: bring the edit into the file, or `--force` only with the person's yes. A model whose root or a script inside it is open in a script editor isn't replaced or deleted (`failed`: "... is open in an editor in Studio"; no flag overrides it): in your copy close it, in the shared place ask the person to, then push again. From a worktree with one copy, `gate push` goes into the copy (`target: "copy:<card>"`). It is the same compare-and-swap as a push into the shared place, so a push after an unchanged build plans nothing. In your copy nobody else edits, so a refusal there means you changed a script in the copy's Studio by hand: don't; push again with `--force` in **your copy only** (`gate push --copy <card> --force`), which is fine because the copy is yours.
 
 - Push exit 1 "copy <card> has no Studio connected": `gate studio up <card>`, then push again. A copy still booting makes the push wait by itself until it is up or serve gives it up (8 minutes at most).
-- Never `gate push --shared` (or `--place`) from a card. It works but warns, and the next land of a new `main` overwrites whatever it put there that `main` lacks (an unchanged `main` is `alreadyLanded` and leaves it there).
+- Never `gate push --shared` (or `--place`) from a card. In a project with `gate.requireCopy` it is refused. Otherwise it warns, and the next land of a new `main` overwrites whatever it put there that `main` lacks (an unchanged `main` is `alreadyLanded` and leaves it there).
 
-**Shared files are git files.** Config, Style, HUD, the server's world module, the Blink definition: edit them in your branch like any file. Keep to the old conventions because they keep merges clean: **only add** (a key, a component, a helper, an event) unless the card or the lead says to change existing behaviour; put additions at the end of their block; mark them `-- added by <card>`. Conflicts are resolved in git when you merge `main`, not by holding anything.
+**Shared files are git files.** Config, Style, HUD, the server's world module, the Blink definition: edit them in your branch like any file. These conventions keep merges clean: **only add** (a key, a component, a helper, an event) unless the card or the lead says to change existing behaviour; put additions at the end of their block; mark them `-- added by <card>`. Conflicts are resolved in git when you merge `main`, not by holding anything.
 
 **Blink** (networking): the source is a `.blink` file in git (for example `net/net.blink`); the build regenerates the Luau (in test-gate, `bun run net`, run by `prebuild`). Add events, never reorder or remove other cards' events, mark yours `-- added by <card>`, and never edit or commit the generated files (they're gitignored). Event numbers change when events are added: anything that reads one (a test sending a raw buffer) reads it from the generated client module of the current build.
 
@@ -130,9 +137,9 @@ gate test src/server/ecs --tier engine --then-studio --json   # then the routed 
 
 Flags: `[paths...] [-t <regex>] [--project <file>] [--timeout 300] [--wait] [--copy [<id>]] [--json]`. Build first: it pushes what the build wrote. The default project is `test.project.json`, else `default.project.json`; it should map `rbxts_include` to the real `include` folder (gate patches RuntimeLib itself). One that maps it to `.jest-roblox/include` fails in a fresh worktree, since only the old jest-roblox prep made that folder: fix the mapping in your branch.
 
-**While you work, use `gate test --copy`** (paths go before it): it runs the build on disk inside your copy (pushed or not, deleted modules gone too), with no boot and no extra RAM. The copy must be up, not playing, and made with `--tests`; its edit mode is untouched, and gate never stops it. Your copy's world and Scripts run beside the specs, so run plain `gate test` once before you land. Exit 1 "loadstring is off in this copy": the copy was made without `--tests`. Use plain `gate test`, or make the copy again. Don't start Play or drive the copy until it is done.
+**While you work, use `gate test --copy`** (paths go before it): it runs the build on disk inside your copy (pushed or not, deleted modules gone too), with no boot and no extra RAM. The copy must be up, not playing, and made with `--tests`; its edit mode is untouched, and gate never stops it. Your copy's world and Scripts run beside the specs, so whoever lands the work runs plain `gate test` once, on the commit that lands (see "Land"). If you hand in instead of landing, run only the specs your change touches. Exit 1 "loadstring is off in this copy": the copy was made without `--tests`. Use plain `gate test`, or make the copy again. Don't start Play or drive the copy until it is done.
 
-**For the inner loop, `gate test <paths> --tier engine --json`** runs the specs in r-engine (a separate engine emulator; `gate engine status` says whether it is installed, `gate engine install` installs the pinned version: ask the person before the first install). No Studio, no serve, about 300 MB a worker and seconds per file, so use it while you iterate. **Exit 0 doesn't mean every file ran: read `complete` and `routed`** (or pass `--strict`, which makes routed files not run exit 1). `files[].routed.reasons` says why a file's r-engine results aren't trusted (unemulated APIs, long virtual time (`virtualTime`: physics, movement, waits), crashes, no tests, `studioOnly` globs in the project file's `gate.test`, a `// gate-test: studio-only (why)` line at the top of the spec). Every root is trusted. **An r-engine failure is never final** (`engineFail`; a crash or hang, `engineError`/`noResult`, too): most test failures pass in Studio (a crash or hang is more likely real, e.g. a loop you just added). Without a Studio run they still give exit 2 but are marked `unconfirmed` (`unconfirmed`, `[engine, unconfirmed]` in text): confirm with `--then-studio` before you fix anything, and never report one as a real failure unconfirmed. When routed files matter now, add `--then-studio` (one Studio test place for just those files; Studio's verdict decides). Its limits: virtual time (real-time waits pass), one DataModel per file (Studio shares one), no physics, no world folder content. **Plain `gate test` (Studio) before you land, always:** an engine pass is never what you hand in as tested (`tested` stays null).
+**For the inner loop, `gate test <paths> --tier engine --json`** runs the specs in r-engine (a separate engine emulator; `gate engine status` says whether it is installed, `gate engine install` installs the pinned version: ask the person before the first install). No Studio, no serve, about 300 MB a worker and seconds per file, so use it while you iterate. **Exit 0 doesn't mean every file ran: read `complete` and `routed`** (or pass `--strict`, which makes routed files not run exit 1). `files[].routed.reasons` says why a file's r-engine results aren't trusted (unemulated APIs, long virtual time (`virtualTime`: physics, movement, waits), crashes, no tests, `studioOnly` globs in the project file's `gate.test`, a `// gate-test: studio-only (why)` line at the top of the spec). Every root is trusted. **An r-engine failure is never final** (`engineFail`; a crash or hang, `engineError`/`noResult`, too): most test failures pass in Studio (a crash or hang is more likely real, e.g. a loop you just added). Without a Studio run they still give exit 2 but are marked `unconfirmed` (`unconfirmed`, `[engine, unconfirmed]` in text): confirm with `--then-studio` before you fix anything, and never report one as a real failure unconfirmed. When routed files matter now, add `--then-studio` (one Studio test place for just those files; Studio's verdict decides). Its limits: virtual time (real-time waits pass), one DataModel per file (Studio shares one), no physics, no world folder content. **An engine pass never replaces a Studio run:** whoever lands still runs plain `gate test` first, and an engine pass is never what you hand in as tested (`tested` stays null).
 
 **Test Studios don't take a copy slot,** so run `gate test` with your copy up; never `gate studio down` your copy to make room for a test. A test Studio still needs RAM: if there isn't enough, `gate test` exits 1 ("not enough free RAM"); run it again with `--wait`, which waits (up to 10 minutes) for RAM instead of failing.
 
@@ -140,15 +147,17 @@ Without `--copy` it is a one-shot run of the project's specs in a fresh hidden t
 
 ### 8. Land
 
-**Land each working piece as it's done,** so the person sees the game grow in Studio. Don't let finished, tested work sit on a branch, or wait for a yes that rule 9 doesn't ask for.
+Recheck `gate workflow --json`. In team mode, feature authors submit the PR and skip to hand-in below. Only the designated integration owner proceeds after review, using `--integration-owner` on every land command including previews.
 
-You land your own card:
+For reviewed team work, sync the approved integration branch, build, run plain `gate test` once on its tip and start at step 3. Respect repository merge rules and permissions.
 
-1. Merge `main` into your branch, with a message that ends in your commits' `Co-Authored-By` trailer (a plain `git merge main` writes a message without it):
+For solo integration or explicitly authorized local merges:
+
+1. Merge the integration branch into your branch following repository commit conventions.
    ```sh
-   git merge main -m "Merge main into <card>" -m "Co-Authored-By: <your model> <noreply@anthropic.com>"
+   git merge main
    ```
-   (the same trailer line your other commits end with). If a unit file conflicts (`CONFLICT ... world/units/<unit>.rbxm`), run `gate world merge <unit> --json` (see "Unit file conflicts"), then `git commit` to finish the merge. Then build, `gate push` (into the copy), `gate world push`, `gate test`, and playtest whatever the merge touched.
+   If a unit file conflicts (`CONFLICT ... world/units/<unit>.rbxm`), run `gate world merge <unit> --json` (see "Unit file conflicts"), then `git commit` to finish the merge. Then build, `gate push` (into the copy), `gate world push`, plain `gate test` (the one full run, on the commit that lands), and playtest whatever the merge touched.
 2. Fast-forward `main` to your branch where `main` is checked out (the main worktree):
    ```sh
    git -C <main worktree> merge --ff-only <card>
@@ -198,6 +207,8 @@ The record lives in the place, so a land from another PC (a collaborator's own g
 
 ### 9. Finish
 
+Keep the copy and worktree while review or integration is pending. Clean up only after checking for unsaved work and active users.
+
 ```sh
 gate copy rm <card>      # stops its Studio and deletes the copy
 git worktree remove ../<repo>-<card>     # when the card's work is merged and landed
@@ -209,7 +220,7 @@ git worktree remove ../<repo>-<card>     # when the card's work is merged and la
 - Follow-up cards you create are pinned to the PC that runs `gate serve` (`p_machine`) and held (`p_held`) unless the lead said to start them: the board starts cards on its own.
 - Hand in the commit with `hand_in`:
   - `what_changed`: files and systems changed, every **Interface** you added (below), and any world paths you changed live
-  - `how_checked`: `gate test` JSON counts and the commit it tested (`tested.commit`; say so when `tested.dirty` is true, and hand in a whole run: `tested.partial` means only some specs ran), lint counts, what the playtest showed, and the land (`main` sha, `landed`). `gate world status --shared --json` shows per copy the commit last tested there, how far it is behind `main` and the landed commit, how old the copy's base is (`behindSecs`) and whether its Studio version differs from the shared Studio's: re-test when your commit is behind `main`
+  - `how_checked`: `gate test` JSON counts and the commit it tested (`tested.commit`; say so when `tested.dirty` is true, and `tested.partial` means only some specs ran: expected when someone else lands, so name the specs; if you landed, give the whole run), lint counts, what the playtest showed, and the PR link for pending team work or the land (`main` sha, `landed`). `gate world status --shared --json` shows per copy the commit last tested there, how far it is behind `main` and the PR link for pending team work or the landed commit, how old the copy's base is (`behindSecs`) and whether its Studio version differs from the shared Studio's: re-test when your commit is behind `main`
   - `not_proven`: a one-line reason for each done-when point with no proof (data paths in a copy, an interface another card hasn't landed yet, a land you couldn't do)
 
 ## Resources: share the PC
@@ -449,13 +460,13 @@ Cards running together depend on each other's names: an attribute, a world hook,
 - **Ready?** `gate doctor --json` on the PC that runs serve: exit 1 means a check failed (no Studio, Studio signed out, an old Gate plugin, no sign-in or key, a RAM alarm). Exit 0 can still carry checks with `level: "warn"`: no serve, no RAM for another hidden Studio, Studio's sign-in not confirmed, plugins in the way. Read those too. A check's `fix` is usually for the person: tell them. Plugins in the way (Rojo's, JestRobloxRunner) and an old or missing Gate plugin: `gate doctor --fix --json` moves those plugins into `~/.gate/plugins-moved/<time>/` (never deletes; `fixed.moved[].restore` moves each back) and installs the Gate plugin; tell the person what moved and that open Studios need a restart. It also moves auto-recovery files ended copies left (`recoveryFiles`) into `~/.gate/recovery-moved/<time>/`, where gate deletes them after 14 days without changes.
 - **Budget:** at most 3 copy Studios on the PC (`gate test` Studios come on top, limited by RAM only). Run no more Studio cards at once than fit (`gate copy list` shows the budget); the rest wait with `gate studio up --wait` or stay held. After a run, `gate copy prune` clears left-over copies.
 - **Pin every card to the computer that runs `gate serve`** (the one with Studio, Windows or a Mac), and hold it (`p_held`) until you start it on purpose. On a Mac a hidden Studio's window flashes briefly as it starts, and a crash shows macOS's "quit unexpectedly" dialog for that copy.
-- **Landing order:** cards land themselves, one at a time per repo. When two cards change the same shared file, the second merges `main` and re-tests before it lands; that's the whole protocol.
+- **Landing order**. Read `gate workflow --json`. In team mode name an integration owner and route reviewed PRs through them. Serialize lands per repo and retest changes affected by integration.
 - **While they run:** quote `gate copy list`, `gate status` and `Coord.summary()` (where Coord isn't retired); don't state from memory. Re-read the board before saying it's clear.
 - **Saving the shared place:** Team Create autosaves; don't save by hand.
 
 ## Setting up a new place for gate
 
 - The project file lists the place in `servePlaceIds`; with `gate serve` already running, `gate serve add <file>` serves it at once (no restart; copies keep running). Otherwise `gate serve --project <file>` runs on the PC with the shared place open in the person's Studio and the Gate plugin installed (`gate plugin install`, then they restart Studio).
-- First land: `gate land --init`, as soon as something works. Don't ask if the person gave this project the place and it's empty (only Roblox's defaults); ask if it holds someone's work.
+- First land by the authorized integrator (add `--integration-owner` in team mode): `gate land --init`, as soon as something works. Don't ask if the person gave this project the place and it's empty (only Roblox's defaults); ask if it holds someone's work.
 - If `ServerStorage.AgentTools` is missing (needed only for live world edits; not in a place that retires Coord from the start: set `"coordRetired": true` beside `"world"` in its project file instead and build every world change as units), create `Coord` and `LintGeometry` from this skill's `scripts/AgentCoord.luau` and `scripts/LintGeometry.luau` as ModuleScripts in the shared place (paste the sources; HTTP to localhost is blocked). Set the `SharedPaths` attribute on `AgentTools` if the place's shared world paths differ from Coord's defaults.
 - **Updating Coord while agents run:** create the new version beside it as `AgentTools.CoordNext`, test it, then in one `execute_luau` destroy `Coord` and rename `CoordNext` to `Coord`. Claims live in `AgentTools.Claims`, so they survive the swap.
