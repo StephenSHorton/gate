@@ -1025,11 +1025,22 @@ fn copy_rig(name: &str, features: Value) -> CopyRig {
                 *f.lock().unwrap() = get(&base, &format!("/gate/test/files?id={id}&nonce={nonce}"));
                 // run mode's plugin reports play, as in any playtest in a copy
                 post(&base, "/gate/activity", json!({"id": "a"}));
-                if let Answer::Result(res) = a.lock().unwrap().clone() {
-                    for via in ["run", "edit"] {
-                        post(&base, "/gate/test/result", json!({"id": id, "nonce": nonce, "result": res, "via": via}));
+                let answer = a.lock().unwrap().clone();
+                let res = match answer {
+                    Answer::Silent => continue,
+                    Answer::Result(res) => {
+                        post(&base, "/gate/test/result", json!({"id": id, "nonce": nonce, "result": res, "via": "run"}));
+                        res
                     }
-                }
+                    Answer::BeganThenFailed | Answer::NotStarted => {
+                        if matches!(answer, Answer::BeganThenFailed) {
+                            let (code, v) = post(&base, "/gate/test/started", json!({"id": id, "nonce": nonce}));
+                            assert_eq!(code, 200, "{v}");
+                        }
+                        json!({"error": "ExecuteRunModeAsync failed", "notStarted": true})
+                    }
+                };
+                post(&base, "/gate/test/result", json!({"id": id, "nonce": nonce, "result": res, "via": "edit"}));
             } else if let Some(job) = out["job"].as_u64() {
                 j.lock().unwrap().push(out.clone());
                 // a world job (no ops) reports no units
@@ -1157,6 +1168,24 @@ fn copy_tests_run_in_the_agents_copy_and_leave_it_as_it_was() {
     let (code, v) = rig.test(&["--copy", "--timeout", "7"]);
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("didn't finish within 7 s") && v["error"].as_str().unwrap().contains("still up"), "{v}");
+    rig.untouched();
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))]
+fn a_copy_run_that_began_is_never_reported_not_started() {
+    let rig = copy_rig("copy-began", json!(["test", "copyTest"]));
+    for (answer, never_started, message) in [
+        (Answer::NotStarted, true, "didn't start the run"),
+        (Answer::BeganThenFailed, false, "couldn't run Jest: ExecuteRunModeAsync failed"),
+        (Answer::Result(json!({"error": "load failed"})), false, "couldn't run Jest: load failed"),
+    ] {
+        *rig.answer.lock().unwrap() = answer;
+        let (code, v) = rig.test(&["--copy"]);
+        assert_eq!(code, 1, "{v}");
+        assert_eq!(v["notStarted"] == true, never_started, "{v}");
+        assert!(v["error"].as_str().unwrap().contains(message), "{v}");
+    }
     rig.untouched();
 }
 
