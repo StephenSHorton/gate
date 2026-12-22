@@ -245,11 +245,18 @@ impl Repo {
     /// `servePlaceIds` of the project file at `rel` (relative to the worktree top) in `commit`,
     /// read from git without checking anything out.
     pub fn serve_place_ids_at(&self, commit: &str, rel: &Path) -> Result<Vec<u64>, String> {
+        self.delivery_at(commit, rel).map(|(ids, _)| ids)
+    }
+
+    /// Read both settings from the exact commit before any build or lease.
+    pub fn delivery_at(&self, commit: &str, rel: &Path) -> Result<(Vec<u64>, crate::project::DeliveryPolicy), String> {
         let rel = rel.to_string_lossy().replace('\\', "/");
         let text = git(&self.here, &["show", &format!("{commit}:{rel}")])
             .map_err(|_| format!("{} has no {rel}: commit the project file there (or pass --project with one it has)", &commit[..commit.len().min(7)]))?;
         let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{rel} in {}: {e}", &commit[..commit.len().min(7)]))?;
-        Ok(v.get("servePlaceIds").and_then(serde_json::Value::as_array).map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect()).unwrap_or_default())
+        let policy = crate::project::DeliveryPolicy::parse(&v)?;
+        let ids = v.get("servePlaceIds").and_then(serde_json::Value::as_array).map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect()).unwrap_or_default();
+        Ok((ids, policy))
     }
 
     /// The commit last landed into `place`, if any.

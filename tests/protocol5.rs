@@ -410,6 +410,55 @@ fn pushes_go_to_the_worktrees_copy_and_shared_only_when_asked() {
 }
 
 #[test]
+fn workflow_filters_registrations_and_serve_rejects_an_unacknowledged_land() {
+    let home = temp_home("workflow");
+    let (wt, project) = worktree(&home);
+    let other = wt.join("other.project.json");
+    std::fs::copy(&project, &other).unwrap();
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+    v["gate"] = json!({"workflow":"team"});
+    std::fs::write(&project, v.to_string()).unwrap();
+    let copies = Copies::new(&home.join(".gate"));
+    register(&copies, "mine", Some(&wt), Some(&project));
+    register(&copies, "other", Some(&wt), Some(&other));
+    register(&copies, "elsewhere", Some(&home), Some(&project));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate")).current_dir(&wt)
+        .env("USERPROFILE", &home).env("HOME", &home).args(["workflow","--json"]).output().unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["registeredCopies"], json!([{"id":"mine","sourcePlace":1}]), "{report}");
+    let r = start(&home, Some(&project), true, |_| {});
+    let shared = Plugin::run(&r.base, &connect(&r, 1, None, "shared"));
+    let (code, v) = post(&r.base, "/gate/push", json!({"project":other, "place":1,
+        "land":{"repoId":"test","sha":"a".repeat(40),"branch":"main"}}));
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("integration-owner"), "{v}");
+    assert_eq!(shared.jobs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn copy_policy_checks_the_served_project_even_when_another_project_omits_it() {
+    let home = temp_home("copy-policy");
+    let (wt, project) = worktree(&home);
+    let other = wt.join("other.project.json");
+    std::fs::copy(&project, &other).unwrap();
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+    v["gate"] = json!({"requireCopy": true, "landBranch": "review"});
+    std::fs::write(&project, v.to_string()).unwrap();
+    register(&Copies::new(&home.join(".gate")), "safe", Some(&wt), None);
+    let r = start(&home, Some(&project), true, |_| {});
+    let shared = Plugin::run(&r.base, &connect(&r, 1, None, "shared"));
+    let copy = Plugin::run(&r.base, &connect(&r, 0, Some(json!({"id":"safe","sourcePlace":1})), "copy"));
+    let (code, v, _) = cli(&r, &wt, &["push"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["target"], "copy:safe");
+    let (code, v) = post(&r.base, "/gate/push", json!({"project":other,"place":1,"force":true}));
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate.requireCopy"), "{v}");
+    assert_eq!(shared.jobs.load(Ordering::SeqCst), 0);
+    drop((copy, shared));
+}
+
+#[test]
 fn copy_pushes_take_service_keys_over_and_the_shared_place_keeps_its_own() {
     let home = temp_home("svc");
     let (wt, project) = worktree(&home);

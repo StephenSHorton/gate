@@ -159,9 +159,40 @@ gate test --tier engine --then-studio     # then the files r-engine can't be tru
 
   or put `// gate-test: studio-only (why)` at the top of a spec. Details, limits (virtual time, one DataModel per file, no physics) and the JSON are in [docs/agents.md](docs/agents.md) ("Fast tests without Studio").
 
-## 7. Land main
+### Choose a project workflow
 
-`main` is what goes into the shared place, and `gate land` is how. It never lands your working tree or your branch, so first get your work into `main`:
+Run `gate workflow --json` before starting work and before delivery. For multiple places, specify `--project <path>`. The offline report shows the current branch, integration branch, private copies registered to this worktree and the expected handoff. Check connectivity separately with `gate copy list`.
+
+Set `workflow` inside the project file's existing `gate` object and commit it so every collaborator sees the choice.
+
+```json
+{ "gate": { "workflow": "team", "landBranch": "develop" } }
+```
+
+- **team** requires a private copy. Submit a pull request against the integration branch and hand off the tests. After review, only the designated integrator should run `gate land --integration-owner`. The flag acknowledges responsibility. Gate does not authenticate the owner or verify GitHub reviews. Use branch protection to enforce reviews.
+- **solo** requires a private copy and lets the author integrate and land tested work.
+- Both modes pin `landBranch` to `main` unless another branch is configured. Setting `requireCopy` to false with either mode is an error.
+- Omitting `workflow` reports `unset` and keeps existing behavior. Follow repository instructions and confirm ownership when unclear.
+
+Upgrade the CLI and running `gate serve` on each machine for enforcement. Refresh the bundled skill with `gate skill install` for Claude Code or `gate skill install --codex` for Codex and start fresh sessions. Existing projects are unchanged until configured.
+
+### Keep development in copies without selecting a workflow
+
+For a team, add the following fields to the top-level `gate` object in your project file. Keep existing fields such as `builds` and `test`.
+
+```json
+"gate": { "requireCopy": true, "landBranch": "develop" }
+```
+
+- `requireCopy` blocks a direct `gate push` to the shared place. A missing copy, `--shared`, `--place`, `--force` or `--adopt` cannot bypass it. Create a copy in each worktree with `gate copy new`. Use `gate push --copy <id>` to choose among several.
+- `landBranch` makes `gate land` use the named local branch and refuses any different `--branch`. Use a short branch name such as `develop` or `release/test`. A land still delivers to the shared place.
+- Both fields are optional. Without them, pushes still fall back to the shared place and lands default to `main` with `--branch` available.
+
+Upgrade the CLI and running serve together. These are safeguards against mistakes. Use Git hosting permissions for branch protection and Roblox permissions for edit access. Gate does not enforce reviews, assign a release owner or block manual Studio edits.
+
+## 7. Land the integration branch
+
+The examples below assume the default branch `main`. Substitute your configured branch throughout. Merge the work you want to deliver into that branch first.
 
 ```sh
 git merge main                       # in your branch: build, test, push into your copy
@@ -254,9 +285,10 @@ Roblox Studio's MCP (`open_cloud_invoke`) uploads only from folders you approve 
 
 ## The agent skill
 
-How agents work on a gate place (branch and worktree, copy, push, playtest, test, merge, land, resource limits, live world edits under claims) is a Claude Code skill built into gate:
+How agents work on a gate place (branch and worktree, copy, push, playtest, test, merge, land, resource limits, live world edits under claims) is a Claude Code and Codex skill built into gate:
 
 ```sh
+gate skill install --codex    # writes $CODEX_HOME/skills/roblox-gate (default ~/.codex/skills/roblox-gate)
 gate skill install    # writes ~/.claude/skills/roblox-gate
 ```
 

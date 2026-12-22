@@ -151,21 +151,24 @@ enum Cmd {
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
         port: u16,
     },
-    /// Deliver main's tip into the shared place: build it in .gate/land-<placeId>, push it, and record it
+    /// Deliver the landing branch's tip into the shared place: build it in .gate/land-<placeId>, push it, and record it
     /// in the place (ServerStorage.GateLanded_<repoId>, cached in refs/gate/landed/<placeId>).
-    /// Refused when main doesn't contain the last land, whichever PC made it.
+    /// Refused when the branch doesn't contain the last land, whichever PC made it.
     #[command(after_help = EXIT_CODES)]
     Land {
-        /// The project file, as a path in this worktree; land uses the same path in main.
+        /// The project file, as a path in this worktree; land uses the same path in the selected branch.
         /// Default: ./default.project.json, else the project this worktree's copy was made with.
         #[arg(long)]
         project: Option<PathBuf>,
         /// The place to land into (default: the one place in the project's servePlaceIds).
         #[arg(long)]
         place: Option<u64>,
-        /// The branch every land comes from.
-        #[arg(long, default_value = "main")]
-        branch: String,
+        /// Branch to land. Defaults to gate.landBranch, otherwise main. A configured branch cannot be overridden.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Team projects only: confirm you are the designated integration owner and review is complete.
+        #[arg(long)]
+        integration_owner: bool,
         /// Build command, run in the project's folder in .gate/land-<placeId> ("" for none). Default: the
         /// project file's gate.land.build, else package.json's build script, else none.
         #[arg(long)]
@@ -423,7 +426,14 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<std::ffi::OsString>,
     },
-    /// The roblox-gate skill for Claude Code: how agents work on a gate place.
+    /// Show the project workflow, integration branch, local copies and handoff instructions. Offline.
+    Workflow {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The roblox-gate skill for Claude Code and Codex.
     Skill {
         #[command(subcommand)]
         cmd: SkillCmd,
@@ -796,6 +806,9 @@ enum SkillCmd {
     /// Write the roblox-gate skill (SKILL.md and its scripts) into ~/.claude/skills/roblox-gate.
     /// Other files in that folder are kept.
     Install {
+        /// Install for Codex under $CODEX_HOME/skills or ~/.codex/skills.
+        #[arg(long, conflicts_with = "path")]
+        codex: bool,
         /// Skill folder to write to instead of ~/.claude/skills/roblox-gate.
         #[arg(long)]
         path: Option<PathBuf>,
@@ -1300,9 +1313,13 @@ fn main() {
             let to = PushTo { place, shared, copy };
             push(port, &project, &to, dry_run, json, adopt, force)
         }
-        Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, allow_stale, take_values, json, port } => {
+        Cmd::Land { project, place, branch, integration_owner, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, allow_stale, take_values, json, port } => {
             let project = project_or_default(project, json);
-            land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, allow_stale, take_values, json, port })
+            IN_LAND.store(true, std::sync::atomic::Ordering::Relaxed);
+            let policy = gate::project::DeliveryPolicy::read(&project).unwrap_or_else(|e| finish_err(json, 1, e));
+            let branch = branch.or(policy.land_branch.clone()).unwrap_or_else(|| "main".into());
+            policy.check_land(&branch, integration_owner).unwrap_or_else(|e| finish_err(json, 2, e));
+            land(&LandArgs { project, place, branch, integration_owner, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, allow_stale, take_values, json, port })
         }
         Cmd::Test { paths, test_name_pattern, project, timeout, wait, copy, sound, force, tier, workers, file_timeout, then_studio, strict, json, port } => {
             let timeout = Duration::from_secs(timeout.max(1));
@@ -1368,7 +1385,18 @@ fn main() {
         Cmd::Studio { cmd: StudioCmd::Up { id, sound, force, wait, wait_secs, json, port } } => studio_up(&id, sound, force, wait, Duration::from_secs(wait_secs), json, port),
         Cmd::Studio { cmd: StudioCmd::Down { id, json, port } } => studio_down(&id, json, port),
         Cmd::View { args } => std::process::exit(gate::view::run(args)),
-        Cmd::Skill { cmd: SkillCmd::Install { path, json } } => skill_install(path, json),
+        Cmd::Workflow { project, json } => workflow(&project_or_default(project, json), json),
+        Cmd::Skill { cmd: SkillCmd::Install { path, codex, json } } => {
+            let path = if codex {
+                let base = std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()).map(PathBuf::from)
+                    .or_else(|| home_dir().map(|p| p.join(".codex")))
+                    .unwrap_or_else(|| finish_err(json, 1, "set CODEX_HOME or use --path <skill folder>"));
+                Some(base.join("skills").join(gate::SKILL_NAME))
+            } else {
+                path
+            };
+            skill_install(path, json)
+        }
         Cmd::World { cmd } => world(cmd),
         Cmd::Upload { cmd: Some(UploadCmd::Record { file, asset_id, moderation, asset_type, by, name, project, json }), .. } => upload_record(file, asset_id, moderation, asset_type, by, name, project, json),
         Cmd::Upload { cmd: None, files, project, dir, asset_type, group, user, json } => upload(files, project, dir, asset_type, group, user, json),
@@ -1773,6 +1801,40 @@ fn world_pull_shared(ctx: &gate::world::cli::Ctx, ids: &[String], place: Option<
     (Out { code, v: json!({"placeId": place, "from": "shared", "units": units, "warnings": warnings, "exitCode": code}), text }, jm)
 }
 
+fn workflow(project: &Path, jm: bool) {
+    use gate::project::{DeliveryPolicy, Workflow};
+    let policy = DeliveryPolicy::read(project).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let ids = gate::project::serve_place_ids(project).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(jm, 1, e));
+    let (worktree, _) = gate::copies::worktree_of(&cwd);
+    let branch = std::process::Command::new("git").args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    let registry = gate::copies::Copies::open().and_then(|c| c.load()).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let copies: Vec<_> = registry.copies.iter().filter(|c| {
+        c.worktree.as_deref().zip(worktree.as_deref()).is_some_and(|(a,b)| same_dir(a,b))
+            && (ids.is_empty() || ids.contains(&c.source_place))
+            && c.project.as_deref().map_or(!ids.is_empty(), |p| same_dir(p, project))
+    }).map(|c| json!({"id":c.id, "sourcePlace":c.source_place})).collect();
+    let target = policy.land_branch.as_deref().unwrap_or("main");
+    let (mode, owner, handoff) = match policy.workflow {
+        Some(Workflow::Solo) => ("solo", "author", "Test in a private copy, integrate the tested branch and run gate land when authorized."),
+        Some(Workflow::Team) => ("team", "integrationOwner", "Test in a private copy, submit a pull request to the integration branch and stop. Only the designated integration owner runs gate land --integration-owner after review."),
+        None => ("unset", "unspecified", "Follow repository instructions. Confirm who integrates before shared delivery if unspecified."),
+    };
+    if jm {
+        println!("{}", json!({
+            "project": project, "workflow": mode, "landBranch": target, "branchPinned": policy.land_branch.is_some(),
+            "requireCopy": policy.require_copy, "currentBranch": branch, "worktree": worktree, "registeredCopies": copies,
+            "whoLands": owner, "agentCanLand": policy.workflow.map(|w| w == Workflow::Solo),
+            "pullRequestRequired": policy.workflow.map(|w| w == Workflow::Team), "handoff": handoff, "exitCode": 0
+        }));
+    } else {
+        println!("Workflow {mode} | integration branch {target} | private copy required {}", policy.require_copy);
+        println!("Current branch {} | registered copies (offline) {}", branch.as_deref().unwrap_or("(none)"), json!(copies));
+        println!("{handoff}");
+    }
+}
+
 fn skill_install(path: Option<PathBuf>, json_mode: bool) {
     let dir = path.map(Ok).unwrap_or_else(gate::skill_dir).unwrap_or_else(|e| finish_err(json_mode, 1, e));
     let files = gate::install_skill(&dir).unwrap_or_else(|e| finish_err(json_mode, 1, e));
@@ -1793,7 +1855,7 @@ fn skill_install(path: Option<PathBuf>, json_mode: bool) {
                 println!("{} {}", state(w), f.display());
             }
         }
-        println!("installed the {} skill in {}. Claude Code sessions started from now on can use it", gate::SKILL_NAME, dir.display());
+        println!("installed the {} skill in {}. Start a new session to use it", gate::SKILL_NAME, dir.display());
     }
 }
 
@@ -2214,6 +2276,10 @@ fn push(port: u16, project: &Path, to: &PushTo, dry_run: bool, json_mode: bool, 
     let started = Instant::now();
     let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
     let (copy, shared_warning) = push_target(to, &cwd).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    if copy.is_none() {
+        let policy = gate::project::DeliveryPolicy::read(project).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+        policy.check_shared(None).unwrap_or_else(|e| finish_err(json_mode, 2, e));
+    }
     let mut report = push_report(port, project, to.place, copy.as_deref(), dry_run, json_mode, adopt, force, None);
     // The push's own warnings (a model written but not fingerprinted), then the real place's: a
     // push into a copy never warns about the place.
@@ -2300,8 +2366,8 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
                 format!("{msg} (gate waited {} s and gave up; nothing was pushed). Push again; `gate copy list` or `gate status` shows whether the Studio is up and busy", started.elapsed().as_secs()),
             );
         }
-        // the play guard: refused, nothing applied
-        finish_err(json_mode, if v["playing"] == true { 2 } else { 1 }, msg);
+        // The play guard and delivery policy refuse before applying any change.
+        finish_err(json_mode, if v["playing"] == true || v["deliveryPolicy"] == true { 2 } else { 1 }, msg);
     };
     let unreadable = |what: &str| -> ! {
         finish_err(
@@ -2351,6 +2417,7 @@ struct LandArgs {
     project: PathBuf,
     place: Option<u64>,
     branch: String,
+    integration_owner: bool,
     build: Option<String>,
     dry_run: bool,
     force: bool,
@@ -2640,7 +2707,6 @@ fn land(a: &LandArgs) {
     use gate::record;
     let started = Instant::now();
     let jm = a.json;
-    IN_LAND.store(true, std::sync::atomic::Ordering::Relaxed);
     LAND_PORT.store(a.port, std::sync::atomic::Ordering::Relaxed);
     let project = gate::server::canonical(&a.project).unwrap_or_else(|e| {
         finish_err(jm, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", a.project.display()))
@@ -2663,16 +2729,15 @@ fn land(a: &LandArgs) {
     // land, re-read the branch under the lock and retry if its default place changed.
     let resolve = || {
         let main = repo.tip(&a.branch).unwrap_or_else(|e| finish_err(jm, 1, e));
+        let (ids, policy) = repo.delivery_at(&main, &rel).unwrap_or_else(|e| finish_err(jm, 1, format!("{} {e}", a.branch)));
+        policy.check_land(&a.branch, a.integration_owner).unwrap_or_else(|e| finish_err(jm, 2, e));
         let place = match a.place {
             Some(p) => p,
-            None => {
-                let ids = repo.serve_place_ids_at(&main, &rel).unwrap_or_else(|e| finish_err(jm, 1, format!("{} {e}", a.branch)));
-                match ids.as_slice() {
-                    [one] => *one,
-                    [] => finish_err(jm, 1, format!("{}'s project lists no servePlaceIds; add the shared place's id to it, or pass --place <id>", a.branch)),
-                    _ => finish_err(jm, 1, format!("the project lists several places {ids:?}; pass --place <id> to pick the one to land into")),
-                }
-            }
+            None => match ids.as_slice() {
+                [one] => *one,
+                [] => finish_err(jm, 1, format!("{}'s project lists no servePlaceIds; add the shared place's id to it, or pass --place <id>", a.branch)),
+                _ => finish_err(jm, 1, format!("the project lists several places {ids:?}; pass --place <id> to pick the one to land into")),
+            },
         };
         (main, place)
     };
@@ -3216,7 +3281,7 @@ fn land(a: &LandArgs) {
     let (mut merged, code) = if world_only {
         (out.clone(), 0)
     } else {
-        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts, "takeValues": a.take_values, "takeServiceValues": a.take_values});
+        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "integrationOwner": a.integration_owner, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts, "takeValues": a.take_values, "takeServiceValues": a.take_values});
         let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
         // the push's own warnings (a model written but not fingerprinted) join the land's
