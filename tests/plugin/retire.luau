@@ -1,6 +1,15 @@
 do
 	local WS = game:GetService("Workspace")
 	local SS = game:GetService("ServerStorage")
+	-- Every place has a StarterGui, and Studio lets no plugin read what it points at a StyleSheet with.
+	local SG = game:GetService("StarterGui")
+	local readRef = RefWalk.read
+	RefWalk.read = function(d, prop)
+		if d == SG and string.find(prop, "StyleSheet$") then
+			error("The current thread cannot read '" .. prop .. "' (lacking capability RobloxScript)")
+		end
+		return readRef(d, prop)
+	end
 	rawset(game, "PlaceId", 1)
 	IS_COPY = false
 	session = "s"
