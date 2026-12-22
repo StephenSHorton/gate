@@ -4549,6 +4549,75 @@ function Assets.run(forSession: string, units: { any }): { any }
 	return results
 end
 
+-- Retirement reads never mark a root. A copied mark at the same path is not the
+-- same instance. Keep weak identities and only the last removal candidate's bytes.
+RefWalk.identities = setmetatable({}, { __mode = "k" })
+RefWalk.serial = 0
+function RefWalk.identity(root: Instance): string
+	if not RefWalk.identities[root] then
+		RefWalk.serial += 1
+		RefWalk.identities[root] = CLIENT .. "/" .. tostring(RefWalk.serial)
+	end
+	return RefWalk.identities[root]
+end
+
+function RefWalk.blockRemoval(root: Instance, u: any, walk: any): string?
+	if findUnit(u, false) ~= root or resolveUnitPath(u.path) ~= root or pathOf(root) ~= u.path
+		or root.Parent == game or not RefWalk.inPlace(root) or not gidOf(root) then
+		return "ambiguous, moved or unmarked root"
+	end
+	if Models.openInside(root) or #Assets.find(root) > 0 then
+		return "open script or unuploaded content"
+	end
+	local targets = { [root] = true }
+	for _, d in root:GetDescendants() do
+		if d:HasTag(GATE_UNIT) or d:GetAttribute(GATE_UNIT) ~= nil then
+			return "nested unit"
+		end
+		targets[d] = true
+	end
+	for d in targets do
+		if not d.Archivable or not gidOf(d) then
+			return "untracked or non-archivable content"
+		end
+	end
+	local _, insts = scan(root)
+	local warnings = {}
+	if #outsideRefs(root, insts, warnings) > 0 or #outsideJoints(root, insts, warnings) > 0 or #warnings > 0 then
+		return "references or joints leave the unit"
+	end
+	for _, x in RefWalk.find(walk, targets) do
+		if not targets[x.holder] then
+			return "another instance points into the unit"
+		end
+	end
+	return nil
+end
+
+function RefWalk.retire(forSession: string, u: any, st: any): any
+	local candidate = RefWalk.candidate
+	RefWalk.candidate = nil
+	local root = findUnit(u, false)
+	assert(root and candidate and candidate.session == forSession and candidate.id == u.id
+		and candidate.identity == u.identity and RefWalk.identity(root) == u.identity, "retirement identity changed")
+	st.refs.walk = st.refs.walk or RefWalk.open(forSession)
+	local now = serializeSettled(root)
+	assert(buffer.tostring(now) == candidate.bytes and fingerprint(now) == u.expectFp, "unit changed before removal")
+	-- No yield from the last serialization through the identity, references and lease checks.
+	local blocked = RefWalk.blockRemoval(root, u, st.refs.walk)
+	assert(not blocked, blocked or "unsafe removal")
+	RefWalk.connected(forSession)
+	assert(not landLeaseLost(st.lease), "lost retirement lease")
+	local record = attrText("GateLanded_" .. string.sub(st.lease.name, 15))
+	assert(record and record == st.lease.record, "landed inventory changed")
+	local stamp = HttpService:JSONDecode(record).world.units[u.id]
+	assert(stamp.path == u.path, "not the stamped path")
+	root:Destroy()
+	st.written = true
+	local left, why = findUnit(u, false)
+	return { unit = u.id, removed = not left and not why, written = true }
+end
+
 -- The first half of one unit of a world job: find it, write it (apply), give it ids (pull).
 -- Returns its result so far; `st.root` is the unit for the second half (`finishUnit`), which
 -- runs once every unit of the job is written, so references between units resolve.
@@ -4557,6 +4626,9 @@ end
 local function worldUnit(forSession: string, job: number, kind: string, u: any, shared: boolean, st: any): { [string]: any }
 	local where = if shared then "the place" else "the copy"
 	local r: { [string]: any } = { unit = u.id }
+	if shared and kind == "apply" and u.retire == true then
+		return RefWalk.retire(forSession, u, st)
+	end
 	if kind == "apply" and u.refsOnly then
 		-- a unit this job doesn't write, whose references point into one it replaces
 		local root, why = findUnit(u, false)
@@ -4586,6 +4658,18 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 			-- marked twice, or another unit at the path, stays refused
 			root, why = resolveUnitPath(tostring(u.path))
 			r.unmarked = if root then true else nil
+		end
+	end
+	if shared and kind == "read" and u.retirement == true then
+		r.retirement = true
+		if root then
+			assert(resolveUnitPath(u.path) == root and gidOf(root), "ambiguous or moved retirement root")
+			r.identity = RefWalk.identity(root)
+			if u.checkRemoval then
+				st.refs.walk = st.refs.walk or RefWalk.open(forSession)
+				r.blocked = RefWalk.blockRemoval(root, u, st.refs.walk)
+				r.safe = r.blocked == nil
+			end
 		end
 	end
 	if shared and kind == "pull" and not root and why and string.find(why, "isn't marked as unit", 1, true) then
@@ -4914,6 +4998,9 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		r.path = pathOf(root)
 		r.overBudget = { bytes = buffer.len(b), limit = budget.bytes }
 		return
+	end
+	if r.retirement and r.safe then
+		RefWalk.candidate = { session = forSession, id = u.id, identity = r.identity, bytes = buffer.tostring(b) }
 	end
 	upload(forSession, job, u.id, b)
 	local fp = fingerprint(b)
@@ -6000,7 +6087,7 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 			local st = { refs = refs, live = if shared and type(w.live) == "table" then w.live else nil, lease = w.lease }
 			states[k] = st
 			local ok, r
-			if shared and kind == "apply" and not (u.insertUnit or u.whole or u.refsOnly or u.merge or u.pivotMerge) then
+			if shared and kind == "apply" and not (u.retire == true or u.insertUnit or u.whole or u.refsOnly or u.merge or u.pivotMerge) then
 				ok, r = false, "gate land lands whole units or merges"
 			else
 				ok, r = pcall(function()

@@ -65,3 +65,4 @@ pub const GATE_UNIT: &str = "GateUnit";
 /// What gate serve's refusal of a shared terrain job says when the plugin there lacks
 /// `terrainLand`: the land then lands code and units and leaves the terrain (`terrain_land`).
 pub const NO_TERRAIN_LAND: &str = "can't land terrain boxes";
+pub mod retire;
