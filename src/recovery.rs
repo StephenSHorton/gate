@@ -196,14 +196,14 @@ impl Cleared {
 }
 
 /// Moves copy `id`'s auto-recovery files from `dir` into a new `home/recovery-moved/<UTC time of
-/// now>/`, once its Studio has ended, then [`prune`]s that folder. `doubt`: why a Studio may still
+/// now>/`, once its Studio has ended, then prunes prior moves. `doubt`: why a Studio may still
 /// have the copy open (its lock, say); then they stay. Callers never fail for what stays.
 pub fn clear(dir: &Path, home: &Path, id: &str, doubt: Option<String>, exe: Option<&str>, now: u64) -> Cleared {
     let mut out = match move_copys(dir, home, id, doubt, exe, now) {
         Ok(c) => c,
         Err(why) => Cleared { kept: Some(format!("{}: {why}", dir.display())), ..Cleared::default() },
     };
-    out.pruned = prune(home, exe, now);
+    out.pruned = prune_to(home, exe, now, KEEP_BYTES, out.to.as_deref());
     out
 }
 
@@ -231,7 +231,7 @@ fn move_copys(dir: &Path, home: &Path, id: &str, doubt: Option<String>, exe: Opt
     Ok(Cleared { moved: moved.into_iter().map(|m| m.name).collect(), to, kept, pruned: 0 })
 }
 
-/// Moved recovery files are kept this many days.
+/// Age limit in days since the last modification.
 pub const KEEP_DAYS: u64 = 14;
 /// The most that files gate moved by itself take together: past it the oldest go first.
 pub const KEEP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -249,48 +249,58 @@ fn moved_at(name: &str) -> Option<u64> {
     crate::auth::parse_iso(&iso).filter(|t| crate::auth::iso(*t) == iso)
 }
 
-/// Deletes moved recovery files from `home/recovery-moved`: those moved over [`KEEP_DAYS`] ago, and
+/// Deletes moved recovery files from `home/recovery-moved`: those last modified over [`KEEP_DAYS`] ago, and
 /// the oldest past [`KEEP_BYTES`]. Files `gate doctor --fix` moved, because someone asked, go by
 /// age only. Returns how many went.
 pub fn prune(home: &Path, exe: Option<&str>, now: u64) -> usize {
-    prune_to(home, exe, now, KEEP_BYTES)
+    prune_to(home, exe, now, KEEP_BYTES, None)
 }
 
-fn prune_to(home: &Path, exe: Option<&str>, now: u64, keep_bytes: u64) -> usize {
+fn prune_to(home: &Path, exe: Option<&str>, now: u64, keep_bytes: u64, just_moved: Option<&Path>) -> usize {
     let Ok(entries) = std::fs::read_dir(home.join(RECOVERY_DIR)) else { return 0 };
-    let mut folders: Vec<(u64, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| Some((moved_at(e.file_name().to_str()?)?, e.path())))
-        .collect();
-    folders.sort_by(|a, b| b.cmp(a)); // newest first
-    let (mut total, mut old) = (0, vec![]);
-    for (at, dir) in folders {
-        let age = now.saturating_sub(at);
-        // without a note that says so, gate didn't move them by itself
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(now);
+    let mut total = 0u64;
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        // The folder stamp identifies gate's folders, but files in one move can have different ages.
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) || entry.file_name().to_str().and_then(moved_at).is_none() {
+            continue;
+        }
+        let dir = entry.path();
         let note = std::fs::read(dir.join(MOVED_NOTE)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
-        let files = list(&dir).unwrap_or_default();
-        let mut go = age > KEEP_DAYS * 24 * 3600;
-        if note.is_some_and(|n| n["auto"] == true) {
-            total += files.iter().filter_map(|f| std::fs::symlink_metadata(&f.file).ok()).map(|m| m.len()).sum::<u64>();
-            go |= total > keep_bytes && age > FRESH_SECS;
-        }
-        if go {
-            old.push((dir, files));
-        }
-    }
-    if old.is_empty() {
-        return 0;
-    }
-    let Ok(lines) = studio_lines(exe) else { return 0 };
-    let mut gone = 0;
-    for (dir, files) in old {
-        for f in files {
-            // one gate can't read is never deleted
-            if !opened(&f, &lines) && mark(&f) == Mark::Copy && std::fs::remove_file(&f.file).is_ok() {
-                gone += 1;
+        let auto = note.is_some_and(|n| n["auto"] == true);
+        for f in list(&dir).unwrap_or_default() {
+            let Ok(meta) = std::fs::symlink_metadata(&f.file) else { continue };
+            let Ok(modified) = meta.modified() else { continue };
+            let bytes = if auto { meta.len() } else { 0 };
+            total += bytes;
+            // A rename preserves even an expired mtime. Count the new bytes, but keep
+            // the entire move available at the path clear returns until a later prune.
+            if Some(dir.as_path()) != just_moved {
+                files.push((modified, bytes, f));
             }
         }
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    let mut lines = None;
+    let mut touched = std::collections::BTreeSet::new();
+    let mut gone = 0;
+    for (modified, bytes, f) in files {
+        let age = now.duration_since(modified).unwrap_or_default();
+        let expired = age > Duration::from_secs(KEEP_DAYS * 24 * 3600);
+        let over = bytes > 0 && total > keep_bytes && age > Duration::from_secs(FRESH_SECS);
+        if !expired && !over {
+            continue;
+        }
+        let Ok(running) = lines.get_or_insert_with(|| studio_lines(exe)) else { return 0 };
+        // Only a successful deletion frees space. Never delete an open or unreadable copy.
+        if !opened(&f, running) && mark(&f) == Mark::Copy && std::fs::remove_file(&f.file).is_ok() {
+            gone += 1;
+            total -= bytes;
+            touched.insert(f.file.parent().unwrap().to_owned());
+        }
+    }
+    for dir in touched {
         // the folder goes once nothing but gate's own note is left in it
         let only_note = std::fs::read_dir(&dir).is_ok_and(|mut d| d.all(|e| e.is_ok_and(|e| e.file_name() == MOVED_NOTE)));
         if only_note {
@@ -440,6 +450,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn clear_preserves_old_autosaves_until_the_next_prune() {
+        let root = scratch("clear-old");
+        let (dir, home) = (root.join("AutoSaves"), root.join(".gate"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = format!("old{}", std::process::id());
+        let bytes = marked(&id);
+        let name = |n| format!("gate-{id}_AutoRecovery_{n}.rbxl");
+        for days in [15, 2] {
+            let path = dir.join(name(days));
+            std::fs::write(&path, &bytes).unwrap();
+            let time = std::time::UNIX_EPOCH + Duration::from_secs(NOW - days * 86400);
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        }
+        let moved = clear(&dir, &home, &id, None, None, NOW);
+        assert_eq!(moved.pruned, 0, "{moved:?}");
+        let to = moved.to.unwrap();
+        for days in [15, 2] {
+            assert_eq!(std::fs::read(to.join(name(days))).unwrap(), bytes);
+        }
+        assert_eq!(prune_to(&home, None, NOW, 0, Some(&to)), 0, "even under size pressure");
+        assert_eq!(prune(&home, None, NOW), 1);
+        assert!(!to.join(name(15)).exists() && to.join(name(2)).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Off Windows and the Mac gate can't list Studios, so nothing moves there.
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
@@ -548,20 +585,30 @@ mod tests {
         let id = format!("pr{}", std::process::id());
         let file = |n: u32| format!("gate-{id}_AutoRecovery_{n}.rbxl");
         let bytes = marked(&id);
+        let set_age = |path: PathBuf, age: u64| {
+            let time = std::time::UNIX_EPOCH + Duration::from_secs(NOW - age);
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        };
         let folder = |age: u64, auto: Option<bool>| {
             let d = root.join(crate::auth::iso(NOW - age).replace(['-', ':'], ""));
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join(file(0)), &bytes).unwrap();
+            set_age(d.join(file(0)), age);
             if let Some(a) = auto {
                 std::fs::write(d.join(MOVED_NOTE), serde_json::json!({"auto": a}).to_string()).unwrap();
             }
             d
         };
-        assert_eq!(prune_to(&home, None, NOW, u64::MAX), 0, "no folder yet");
+        assert_eq!(prune_to(&home, None, NOW, u64::MAX, None), 0, "no folder yet");
 
         // by age, whoever moved them
         let (by_gate, by_doctor, no_note) = (folder(15 * DAY, Some(true)), folder(16 * DAY, Some(false)), folder(17 * DAY, None));
         let young = folder(13 * DAY, Some(true));
+        // A recent folder can contain an expired file and an old folder a recent one.
+        std::fs::write(young.join(file(1)), &bytes).unwrap();
+        set_age(young.join(file(1)), 15 * DAY);
+        std::fs::write(by_gate.join(file(1)), &bytes).unwrap();
+        set_age(by_gate.join(file(1)), DAY);
         // what isn't gate's to delete stays, and so does its folder
         let mixed = folder(18 * DAY, Some(true));
         std::fs::write(mixed.join(file(1)), b"<roblox!cut off").unwrap();
@@ -569,26 +616,38 @@ mod tests {
         std::fs::write(mixed.join(file(3)), &bytes).unwrap();
         std::fs::write(lock_file(&mixed.join(file(3))), b"").unwrap(); // open in a Studio
         std::fs::write(mixed.join("mine.rbxl"), &bytes).unwrap();
+        for n in 1..=3 {
+            set_age(mixed.join(file(n)), 18 * DAY);
+        }
         // a folder gate didn't name
         let persons = root.join("keep");
         std::fs::create_dir_all(&persons).unwrap();
         std::fs::write(persons.join(file(0)), &bytes).unwrap();
-        assert_eq!(prune_to(&home, None, NOW, u64::MAX), 4);
-        assert!(!by_gate.exists() && !by_doctor.exists() && !no_note.exists());
+        assert_eq!(prune_to(&home, None, NOW, u64::MAX, None), 5);
+        assert!(!by_gate.join(file(0)).exists() && !by_doctor.exists() && !no_note.exists());
+        assert!(by_gate.join(file(1)).exists() && !young.join(file(1)).exists());
+        std::fs::remove_dir_all(&by_gate).unwrap();
         assert!(young.join(file(0)).exists() && persons.join(file(0)).exists());
         let mut left = vec![file(1), file(2), file(3), format!("{}.lock", file(3)), "mine.rbxl".into(), MOVED_NOTE.to_string()];
         left.sort();
         assert_eq!(names(&mixed), left);
-        assert_eq!(prune_to(&home, None, NOW, u64::MAX), 0);
+        assert_eq!(prune_to(&home, None, NOW, u64::MAX, None), 0);
         std::fs::remove_dir_all(&mixed).unwrap();
 
         // by size: room for two and a half
         let (fresh, newer, older) = (folder(DAY / 2, Some(true)), folder(2 * DAY, Some(true)), folder(3 * DAY, Some(true)));
         let (asked, unsaid) = (folder(4 * DAY, Some(false)), folder(5 * DAY, None));
-        assert_eq!(prune_to(&home, None, NOW, bytes.len() as u64 * 5 / 2), 2);
-        assert!(fresh.exists() && newer.exists() && !older.exists() && !young.exists());
-        assert_eq!(prune_to(&home, None, NOW, 0), 1);
-        assert!(fresh.exists() && !newer.exists() && asked.exists() && unsaid.exists());
+        // Reverse folder order and put the oldest file beside the newest.
+        set_age(older.join(file(0)), DAY + 1);
+        std::fs::write(fresh.join(file(1)), &bytes).unwrap();
+        set_age(fresh.join(file(1)), 14 * DAY);
+        let size = bytes.len() as u64;
+        assert_eq!(prune_to(&home, None, NOW, size * 4, None), 1);
+        assert!(fresh.join(file(0)).exists() && !fresh.join(file(1)).exists());
+        assert_eq!(prune_to(&home, None, NOW, size * 5 / 2, None), 2);
+        assert!(fresh.exists() && !newer.exists() && older.exists() && !young.exists());
+        assert_eq!(prune_to(&home, None, NOW, 0, None), 1);
+        assert!(fresh.exists() && !older.exists() && asked.exists() && unsaid.exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 

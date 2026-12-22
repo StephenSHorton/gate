@@ -206,7 +206,7 @@ pub struct PluginInstall {
 /// Writes the plugin into `dir` (created if missing). A plugin it replaces is first copied to a
 /// new `Gate-<UTC time of now>.lua` (`-2`, `-3`... when that exists) in `backups`, so a bad
 /// update can be undone; with no backup there (`None`: no home folder, or the copy failed)
-/// nothing is written. Then only the newest [`PLUGIN_BACKUPS_KEPT`] of those names are kept;
+/// nothing is written. Then only the newest [`PLUGIN_BACKUPS_KEPT`] by modification time are kept;
 /// other files in `backups` are never touched.
 pub fn install_plugin(dir: &std::path::Path, backups: Option<&std::path::Path>, now: u64) -> Result<PluginInstall, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
@@ -269,11 +269,17 @@ fn plugin_backup_key(name: &str) -> Option<(String, u32)> {
 /// a file that can't be removed stays.
 fn prune_plugin_backups(root: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(root) else { return };
-    let mut ours: Vec<((String, u32), std::path::PathBuf)> =
-        entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).filter_map(|e| Some((plugin_backup_key(e.file_name().to_str()?)?, e.path()))).collect();
-    ours.sort();
+    let mut ours: Vec<_> = entries.flatten().filter_map(|e| {
+        let key = plugin_backup_key(e.file_name().to_str()?)?;
+        let meta = e.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some((meta.modified().ok()?, key, e.path()))
+    }).collect();
+    ours.sort(); // the timestamp and sequence in the name only break equal-mtime ties
     let extra = ours.len().saturating_sub(PLUGIN_BACKUPS_KEPT);
-    for (_, f) in ours.into_iter().take(extra) {
+    for (_, _, f) in ours.into_iter().take(extra) {
         let _ = std::fs::remove_file(f);
     }
 }
@@ -519,6 +525,21 @@ mod plugin_tests {
         assert!(e.contains("left as it was"), "{e}");
         assert_eq!(std::fs::read_to_string(dir.join(PLUGIN_FILE)).unwrap(), "old 8");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plugin_prune_keeps_the_five_most_recently_modified_files() {
+        let home = scratch("plugin-mtimes");
+        let backups = home.join(".gate").join(PLUGIN_BACKUP_DIR);
+        std::fs::create_dir_all(&backups).unwrap();
+        for (i, age) in [1, 4, 2, 5, 3, 7, 6].into_iter().enumerate() {
+            let path = backups.join(format!("Gate-20261211T23342{i}Z.lua"));
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_797_032_065 - age);
+            std::fs::File::create(path).unwrap().set_modified(time).unwrap();
+        }
+        prune_plugin_backups(&backups);
+        assert_eq!(names(&backups), (0..5).map(|i| format!("Gate-20261211T23342{i}Z.lua")).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]
