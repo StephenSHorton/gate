@@ -1,0 +1,53 @@
+do
+	local WS = game:GetService("Workspace")
+	local SS = game:GetService("ServerStorage")
+	rawset(game, "PlaceId", 1)
+	IS_COPY = false
+	session = "s"
+	game:GetService("CollectionService")._extra.GetTagged = function(_, tag)
+		local out = {}
+		for _, d in game:GetDescendants() do
+			if d:HasTag(tag) then
+				table.insert(out, d)
+			end
+		end
+		return out
+	end
+	local function makeRoot()
+		local root = make("Folder", "Shelf", WS, nil, { GateUnit = "shelf", GateId = "root" })
+		root:AddTag("GateUnit")
+		return root
+	end
+	local unit = makeRoot()
+	local lease = { name = "GateLandLease_abc", landId = "retire", record = encodeJson({world={units={shelf={path="Workspace.Shelf"}}}}) }
+	SS:SetAttribute("GateLanded_abc", lease.record)
+	local function read()
+		local u = { id="shelf", path="Workspace.Shelf", retirement=true, checkRemoval=true }
+		return runWorld("s", 1, {kind="read", shared=true, live={}, units={u}})[1]
+	end
+	local function remove(r)
+		local u = { id="shelf", path="Workspace.Shelf", retire=true, identity=r.identity, expectFp=r.fp }
+		return runWorld("s", 2, {kind="apply", shared=true, lease=lease, units={u}})[1]
+	end
+	local r = read()
+	check(r.safe and r.identity and unit.Parent == WS, "safe read " .. tostring(r.error or r.blocked))
+	check(remove(r).error and unit.Parent == WS, "no lease")
+	SS:SetAttribute(lease.name, encodeJson({landId="retire", ["until"]=1e12}))
+	r = read()
+	unit.Parent = nil
+	unit = makeRoot()
+	check(remove(r).error and unit.Parent == WS, "same marks, new instance")
+	r = read()
+	local child = make("Part","Extra",unit,nil,{ GateId="extra" })
+	check(remove(r).error and unit.Parent == WS, "edit after read")
+	child:Destroy()
+	r = read()
+	local link = make("ObjectValue","Link",WS)
+	link.Value = unit
+	check(remove(r).error and unit.Parent == WS, "new inbound reference")
+	link:Destroy()
+	local result = remove(read())
+	check(result.removed and not read().found, "verified removal " .. tostring(result.error))
+end
+if FAILS > 0 then error(FAILS .. " plugin check(s) failed") end
+print("all plugin checks passed")

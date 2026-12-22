@@ -71,6 +71,9 @@ impl Place {
             .ok_or("no root identity")?
             .to_owned();
         let tree = Tree::read(&fetch_blob(self.port, job, id)?)?;
+        if tree.unit_id().as_deref() != Some(id) {
+            return Err("serialized root has no matching unit mark".into());
+        }
         let mut refs: Vec<OutRef> =
             serde_json::from_value(r["refs"].clone()).map_err(|_| "unreadable references")?;
         refs.sort();
@@ -129,13 +132,8 @@ impl Place {
                     Ok((status, identity, r)) => {
                         row.status = status;
                         row.identity = identity;
-                        if status == "missing" || decision == Some("preserve") {
-                            row.outcome = "planned";
-                        } else if removing
-                            && status == "unchanged"
-                            && s.live.is_empty()
-                            && r["safe"] == true
-                        {
+                        let safe = status == "unchanged" && s.live.is_empty() && r["safe"] == true;
+                        if status == "missing" || decision == Some("preserve") || (removing && safe) {
                             row.outcome = "planned";
                         } else {
                             row.reason = Some(if removing {

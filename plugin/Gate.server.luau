@@ -4576,10 +4576,13 @@ function RefWalk.blockRemoval(root: Instance, u: any, walk: any): string?
 		end
 		targets[d] = true
 	end
+	local ids = {}
 	for d in targets do
-		if not d.Archivable or not gidOf(d) then
-			return "untracked or non-archivable content"
+		local id = gidOf(d)
+		if not d.Archivable or not id or id == "" or ids[id] or derivedRoot(d) then
+			return "untracked, duplicate, generated or non-archivable content"
 		end
+		ids[id] = true
 	end
 	local _, insts = scan(root)
 	local warnings = {}
@@ -4612,6 +4615,14 @@ function RefWalk.retire(forSession: string, u: any, st: any): any
 	assert(record and record == st.lease.record, "landed inventory changed")
 	local stamp = HttpService:JSONDecode(record).world.units[u.id]
 	assert(stamp.path == u.path, "not the stamped path")
+	for name, value in ServerStorage:GetAttributes() do
+		if string.sub(name, 1, 11) == "GateLanded_" and name ~= "GateLanded_" .. string.sub(st.lease.name, 15) then
+			local other = HttpService:JSONDecode(value)
+			for id, managed in (other.world and other.world.units) or {} do
+				assert(id ~= u.id and managed.path ~= u.path, "another repository manages this root")
+			end
+		end
+	end
 	root:Destroy()
 	st.written = true
 	local left, why = findUnit(u, false)

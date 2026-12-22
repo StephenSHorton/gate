@@ -297,3 +297,8 @@ fn plugin_copy_jobs_refuse_while_playing() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/play_guard.luau")).unwrap();
     run(&body, "play_guard");
 }
+
+#[test]
+fn plugin_retirement_rechecks_identity_edits_references_and_lease() {
+    run(include_str!("plugin/retire.luau"), "retire");
+}
