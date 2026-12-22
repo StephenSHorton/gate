@@ -669,6 +669,14 @@ pub(crate) fn merge_refs(base: &[OutRef], ours: &[OutRef], live: &[OutRef], inse
     (point, clashes)
 }
 
+fn land_refs(m: &Merge, [base, ours, live]: [&[OutRef]; 3], inserted: &HashSet<String>, replaced: &HashSet<String>, take: &dyn Fn(&str, &str) -> bool) -> (Vec<Value>, Vec<RefClash>) {
+    // The plugin deletes before pointing refs. Still detect a live re-point as a conflict,
+    // but never send a clear for a holder the same plan destroys.
+    let (mut point, clashes) = merge_refs(base, ours, live, inserted, replaced, take);
+    point.retain(|r| r.get("target").is_some() || !r["instance"].as_str().is_some_and(|g| m.deleted.contains(g)));
+    (point, clashes)
+}
+
 fn sorted(mut v: Vec<OutRef>) -> Vec<OutRef> {
     v.sort();
     v.dedup();
@@ -985,7 +993,7 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
             replaced.insert(op["gid"].as_str().unwrap_or("").to_string());
         }
     }
-    let (point, clashes) = merge_refs(&base_refs, &o.refs, &live_refs, &inserted, &replaced, &take);
+    let (point, clashes) = land_refs(&m, [&base_refs, &o.refs, &live_refs], &inserted, &replaced, &take);
     for (inst, prop, b, our, l) in clashes {
         let w = |x: &Option<String>| x.clone().unwrap_or_else(|| "(empty)".into());
         let path = obg.get(inst.as_str()).map(|i| ob.path(*i)).unwrap_or_else(|| inst.clone());
@@ -1901,6 +1909,42 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         assert_eq!(package_link_warning("harbor", &tree(false)), None);
         let w = package_link_warning("harbor", &tree(true)).unwrap();
         assert!(w.contains("PackageLink under Harbor.Crate") && w.contains("may not survive a land") && w.contains("W-S7"), "{w}");
+    }
+
+    #[test]
+    fn generator_clears_only_for_surviving_models() {
+        use crate::world::GATE_ID;
+        use rbx_dom_weak::{types::Attributes, InstanceBuilder, WeakDom};
+
+        let unit = |before: bool| {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let node = |class: &str, id: &str| InstanceBuilder::new(class).with_name(id).with_property("Attributes", Attributes::new().with(GATE_ID, id));
+            let root = dom.insert(dom.root_ref(), node("Model", "root"));
+            if before {
+                dom.insert(root, node("ProceduralModel", "removed"));
+                let folder = dom.insert(root, node("Folder", "folder"));
+                dom.insert(folder, node("ProceduralModel", "nested"));
+            }
+            dom.insert(root, node("ProceduralModel", "kept"));
+            let mut bytes = vec![];
+            rbx_binary::to_writer(&mut bytes, &dom, &[root]).unwrap();
+            Tree::read(&bytes).unwrap().pruned()
+        };
+        let base = unit(true);
+        let take = |_: &str, _: &str| false;
+        let m = crate::world::merge::merge(&base, &unit(false), &base, &take);
+        assert!(m.conflicts.is_empty(), "{m:?}");
+        assert_eq!(m.ops.iter().filter(|o| o["op"] == "delete").count(), 2);
+        let refs = ["removed", "nested", "kept"].map(|id| r(id, "Generator", "ReplicatedStorage.Wall"));
+        let empty = HashSet::new();
+        let (point, clashes) = land_refs(&m, [&refs, &[], &refs], &empty, &empty, &take);
+        assert!(clashes.is_empty());
+        assert_eq!(point, vec![json!({"instance": "kept", "property": "Generator", "check": true, "expect": "ReplicatedStorage.Wall"})]);
+        let mut live = refs.clone();
+        live[0].target = "ReplicatedStorage.Other".into();
+        let (_, clashes) = land_refs(&m, [&refs, &[], &live], &empty, &empty, &take);
+        assert_eq!(clashes.len(), 1);
+        assert_eq!(clashes[0].0, "removed");
     }
 
     #[test]
