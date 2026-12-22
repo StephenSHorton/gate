@@ -151,7 +151,7 @@ enum Cmd {
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
         port: u16,
     },
-    /// Deliver the landing branch's tip into the shared place: build it in .gate/land, push it, and record it
+    /// Deliver the landing branch's tip into the shared place: build it in .gate/land-<placeId>, push it, and record it
     /// in the place (ServerStorage.GateLanded_<repoId>, cached in refs/gate/landed/<placeId>).
     /// Refused when the branch doesn't contain the last land, whichever PC made it.
     #[command(after_help = EXIT_CODES)]
@@ -169,7 +169,7 @@ enum Cmd {
         /// Team projects only: confirm you are the designated integration owner and review is complete.
         #[arg(long)]
         integration_owner: bool,
-        /// Build command, run in the project's folder in .gate/land ("" for none). Default: the
+        /// Build command, run in the project's folder in .gate/land-<placeId> ("" for none). Default: the
         /// project file's gate.land.build, else package.json's build script, else none.
         #[arg(long)]
         build: Option<String>,
@@ -191,7 +191,7 @@ enum Cmd {
         /// First land of a place: treat what it holds now as landed, then land main.
         #[arg(long)]
         init: bool,
-        /// Seconds to wait, in all, for other lands: one in this repo (into any place) and one
+        /// Seconds to wait, in all, for other lands: one in this repo (same place) and one
         /// from any PC holding the place's land lease. Past it nothing is changed (exit 2).
         #[arg(long, default_value_t = 900)]
         wait: u64,
@@ -2714,8 +2714,6 @@ fn land(a: &LandArgs) {
     let folder = project.parent().unwrap_or(Path::new(".")).to_path_buf();
     let repo = gate::land::Repo::find(&folder).unwrap_or_else(|e| finish_err(jm, 1, e));
     let rel = gate::land::project_rel(&repo.here, &project).unwrap_or_else(|e| finish_err(jm, 1, e));
-    let dir = repo.land_dir();
-    let in_land = dir.join(&rel);
     if let Some(m) = &a.min_gate {
         if record::parse_version(m).is_none() {
             finish_err(jm, 1, format!("--min-gate {m:?} isn't a version (like 0.4.0)"));
@@ -2725,22 +2723,39 @@ fn land(a: &LandArgs) {
         }
     }
     // a.wait is one budget: the lease's wait below counts from `started` too
-    let _lock = repo
-        .lock(a.wait, &|| eprintln!("waiting: another gate land in this repo is running (up to {} s, --wait)", a.wait.as_secs()))
-        .unwrap_or_else(|e| finish_err(jm, e.code(), e.text()));
-    let main = repo.tip(&a.branch).unwrap_or_else(|e| finish_err(jm, 1, e));
-    let (ids, policy) = repo.delivery_at(&main, &rel).unwrap_or_else(|e| finish_err(jm, 1, format!("{} {e}", a.branch)));
-    policy.check_land(&a.branch, a.integration_owner).unwrap_or_else(|e| finish_err(jm, 2, e));
-    let place = match a.place {
-        Some(p) => p,
-        None => {
-            match ids.as_slice() {
+    let waiting = || eprintln!("waiting: another gate land in this repo is running (up to {} s, --wait)", a.wait.as_secs());
+    let _repo_lock = repo.shared_lock(a.wait, &waiting).unwrap_or_else(|e| finish_err(jm, e.code(), e.text()));
+    // Resolve the default place from the exact commit we build. If queued behind another
+    // land, re-read the branch under the lock and retry if its default place changed.
+    let resolve = || {
+        let main = repo.tip(&a.branch).unwrap_or_else(|e| finish_err(jm, 1, e));
+        let (ids, policy) = repo.delivery_at(&main, &rel).unwrap_or_else(|e| finish_err(jm, 1, format!("{} {e}", a.branch)));
+        policy.check_land(&a.branch, a.integration_owner).unwrap_or_else(|e| finish_err(jm, 2, e));
+        let place = match a.place {
+            Some(p) => p,
+            None => match ids.as_slice() {
                 [one] => *one,
                 [] => finish_err(jm, 1, format!("{}'s project lists no servePlaceIds; add the shared place's id to it, or pass --place <id>", a.branch)),
                 _ => finish_err(jm, 1, format!("the project lists several places {ids:?}; pass --place <id> to pick the one to land into")),
+            },
+        };
+        (main, place)
+    };
+    let (mut main, mut place) = resolve();
+    let _place_lock = loop {
+        let lock = repo.place_lock(place, a.wait.saturating_sub(started.elapsed()), &waiting)
+            .unwrap_or_else(|e| finish_err(jm, e.code(), e.text()));
+        if lock.waited {
+            let locked = place;
+            (main, place) = resolve();
+            if place != locked {
+                continue;
             }
         }
+        break lock;
     };
+    let dir = repo.land_dir(place);
+    let in_land = dir.join(&rel);
     let (repo_id, repo_id_from) = record::repo_id(&repo, &main, &rel).unwrap_or_else(|e| finish_err(jm, 1, e));
     let landed_name = record::landed_attr(&repo_id);
     let lease_name = record::lease_attr(&repo_id);
@@ -3212,9 +3227,8 @@ fn land(a: &LandArgs) {
     gate::trace::took(started, || "land: guard + plan".into());
     // 4. Build (not when only owned units wait: main's code is in the place already).
     if !world_only {
-        if let Err(e) = repo.prepare_worktree(&main) {
-
-            land_end(jm, out, 1, Some(&e), started);
+        if let Err(e) = repo.prepare_worktree(place, &main, a.wait.saturating_sub(started.elapsed())) {
+            land_end(jm, out, e.code(), Some(&e.text()), started);
         }
         if !in_land.exists() {
             let why = format!("{} {} has no {}: commit the project file to {} (or pass --project with one it has)", a.branch, short(&main), rel.display(), a.branch);

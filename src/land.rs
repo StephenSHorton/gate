@@ -5,18 +5,16 @@
 //!   `GateLanded_<repoId>`, see `record`), so lands from every PC check against one record.
 //!   `refs/gate/landed/<placeId>` (in the project repo, shared by every worktree) is this repo's
 //!   cache of it, and the fallback when the place has no record yet.
-//! - A land builds `main`'s tip in a dedicated worktree, `<main worktree>/.gate/land`, and
+//! - A land builds `main`'s tip in a dedicated worktree, `<main worktree>/.gate/land-<placeId>`, and
 //!   refuses when that tip doesn't descend from the landed commit: some other land put code into
 //!   the place that this `main` lacks, and pushing it would delete or revert that code. A landed
 //!   commit this clone doesn't have (landed from another clone) is refused too: fetch it.
 //! - The first land of a place has no record and no ref; `--init` records what the place holds
 //!   now as landed.
 //! - Between PCs, lands take turns through the place's lease (`GateLandLease_<repoId>`).
-//! - Lands in one repo take turns under `<git common dir>/gate/land.lock` (a file lock across
-//!   processes), held across checkout, build, push and the ref move, whatever place each lands
-//!   into: they share the one `.gate/land` worktree (checkout, `git clean`, build output). A land
-//!   waits for it at most `--wait`, the same budget as the place's lease. The ref moves by
-//!   compare-and-swap too.
+//! - Lands share the repo lock (exclusive for older gates and shared world edits). Each
+//!   holds its own `gate/land-<placeId>.lock` across checkout, build, push and the ref move.
+//!   Both locks and the lease share one `--wait` budget. The ref moves by compare-and-swap too.
 //! - With a remote (`origin`, or the only one), a land that recorded shares `landed_ref` there
 //!   (`share_landed`), never publishing a commit nobody pushed: only when a remote-tracking ref
 //!   already contains the landed commit, then one `ls-remote` of the ref and of those branches
@@ -197,7 +195,7 @@ pub struct Repo {
     pub common: PathBuf,
     /// The top of the worktree the command ran in.
     pub here: PathBuf,
-    /// The main worktree's top (where `.gate/land` goes).
+    /// The main worktree's top (where `.gate/land-<placeId>` goes).
     pub main_worktree: PathBuf,
 }
 
@@ -232,9 +230,9 @@ impl Repo {
         Ok(Repo { common, here, main_worktree })
     }
 
-    /// Where `gate land` builds: `<main worktree>/.gate/land`.
-    pub fn land_dir(&self) -> PathBuf {
-        self.main_worktree.join(".gate").join("land")
+    /// Where `gate land` builds: `<main worktree>/.gate/land-<placeId>`.
+    pub fn land_dir(&self, place: u64) -> PathBuf {
+        self.main_worktree.join(".gate").join(format!("land-{place}"))
     }
 
     /// The commit `branch` points at.
@@ -285,27 +283,44 @@ impl Repo {
         git(&self.here, &["update-ref", &landed_ref(place), new, old.unwrap_or("")]).map(|_| ())
     }
 
-    /// Checks `commit` out, detached, in `.gate/land`, adding the worktree when needed (with
+    /// Checks `commit` out, detached, in `.gate/land-<placeId>`, adding the worktree when needed (with
     /// `core.autocrlf=false`: the commit's bytes, the same on every PC, as the mirror does), and
     /// removes everything else from it except `node_modules` and `.gate` (so stale build output
     /// from an earlier land can't be pushed). Returns the worktree's folder.
-    pub fn prepare_worktree(&self, commit: &str) -> Result<PathBuf, String> {
-        let dir = self.land_dir();
-        self.exclude_gate_dir();
+    pub fn prepare_worktree(&self, place: u64, commit: &str, wait: Duration) -> Result<PathBuf, LockErr> {
+        let dir = self.land_dir(place);
         let registered = dir.join(".git").exists() && git(&dir, &["rev-parse", "--show-toplevel"]).map(|t| clean_path(PathBuf::from(t)) == clean_path(dir.clone())).unwrap_or(false);
+        // Serialize only first-time registration (info/exclude, legacy move and prune).
+        // Never put a new checkout inside the old one: an old git clean could erase it.
+        if !registered {
+            let _guard = self.lock_file("land-setup.lock", false, wait, &|| eprintln!("waiting: another gate land is preparing its worktree"))?;
+            self.exclude_gate_dir();
+            let old = self.main_worktree.join(".gate/land");
+            // Keep installed dependencies if Git can move the old checkout. Otherwise
+            // leave it alone and create a new worktree.
+            let moved = !dir.exists() && old.join(".git").is_file()
+                && git(&self.here, &["worktree", "move", &old.to_string_lossy(), &dir.to_string_lossy()]).is_ok();
+            self.checkout_land(&dir, commit, moved).map_err(LockErr::Failed)?;
+        } else {
+            self.checkout_land(&dir, commit, true).map_err(LockErr::Failed)?;
+        }
+        git(&dir, &["clean", "-ffdxq", "-e", "node_modules", "-e", ".gate"]).map_err(LockErr::Failed)?;
+        Ok(clean_path(dir))
+    }
+
+    fn checkout_land(&self, dir: &Path, commit: &str, registered: bool) -> Result<(), String> {
         if registered {
-            git(&dir, &["-c", "core.autocrlf=false", "checkout", "--quiet", "--detach", "--force", commit])?;
+            git(dir, &["-c", "core.autocrlf=false", "checkout", "--quiet", "--detach", "--force", commit])?;
         } else {
             let _ = git(&self.here, &["worktree", "prune"]);
             if dir.exists() {
-                std::fs::remove_dir_all(&dir).map_err(|e| format!("{} is in the way and can't be removed ({e}); delete it and land again", dir.display()))?;
+                std::fs::remove_dir_all(dir).map_err(|e| format!("{} is in the way and can't be removed ({e}); delete it and land again", dir.display()))?;
             }
             std::fs::create_dir_all(dir.parent().unwrap()).map_err(|e| format!("create {}: {e}", dir.display()))?;
             let d = dir.to_string_lossy().to_string();
             git(&self.here, &["-c", "core.autocrlf=false", "worktree", "add", "--quiet", "--force", "--detach", &d, commit])?;
         }
-        git(&dir, &["clean", "-ffdxq", "-e", "node_modules", "-e", ".gate"])?;
-        Ok(clean_path(dir))
+        Ok(())
     }
 
     /// Keeps `.gate/` out of `git status` in the main worktree (`info/exclude`, never a
@@ -324,9 +339,21 @@ impl Repo {
     /// Takes the land lock, waiting up to `limit` (the command's `--wait`); `waiting` is called
     /// once if it has to wait.
     pub fn lock(&self, limit: Duration, waiting: &dyn Fn()) -> Result<LandLock, LockErr> {
+        self.lock_file("land.lock", false, limit, waiting)
+    }
+
+    pub fn shared_lock(&self, limit: Duration, waiting: &dyn Fn()) -> Result<LandLock, LockErr> {
+        self.lock_file("land.lock", true, limit, waiting)
+    }
+
+    pub fn place_lock(&self, place: u64, limit: Duration, waiting: &dyn Fn()) -> Result<LandLock, LockErr> {
+        self.lock_file(&format!("land-{place}.lock"), false, limit, waiting)
+    }
+
+    fn lock_file(&self, name: &str, shared: bool, limit: Duration, waiting: &dyn Fn()) -> Result<LandLock, LockErr> {
         let dir = self.common.join("gate");
         std::fs::create_dir_all(&dir).map_err(|e| LockErr::Failed(format!("create {}: {e}", dir.display())))?;
-        let path = dir.join("land.lock");
+        let path = dir.join(name);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -337,8 +364,8 @@ impl Repo {
         let started = Instant::now();
         let mut said = false;
         loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(LandLock { _file: file }),
+            match if shared { file.try_lock_shared() } else { file.try_lock() } {
+                Ok(()) => return Ok(LandLock { _file: file, waited: said }),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if !said {
                         waiting();
@@ -359,12 +386,12 @@ impl Repo {
     }
 }
 
-/// Why `Repo::lock` didn't take the lock.
+/// Why locking or preparing the land worktree failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockErr {
     /// Another land held it past the wait: nothing was done (exit 2, like a held lease).
     TimedOut(String),
-    /// The lock file couldn't be made or locked (exit 1).
+    /// The lock or checkout failed (exit 1).
     Failed(String),
 }
 
@@ -386,6 +413,7 @@ impl LockErr {
 /// Held while a land runs; dropping it (or the process ending) lets the next one in.
 pub struct LandLock {
     _file: File,
+    pub waited: bool,
 }
 
 /// The guard's answer for one land.

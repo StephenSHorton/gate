@@ -1454,7 +1454,7 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
         }
     }
     // Another clone of a served project's repo (another PC's layout on this one, or its
-    // `.gate/land` worktree): the same repo id and the same project file in it, and the repos
+    // `.gate/land-<placeId>` worktree): the same repo id and the same project file in it, and the repos
     // linked by a remote. It goes only to the places that served project is bound to and its
     // own servePlaceIds list.
     let mut clone_places: Vec<u64> = vec![];
