@@ -1374,6 +1374,12 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         r["identity"] = json!(format!("{root:?}"));
         r["warnings"] = json!([]);
         r["isolated"] = json!(marked.len() == 1 && u["referenceProperties"]["Sound"].is_array());
+        // Every place has a StarterGui, and Studio lets no plugin read these two of it.
+        let asked = u["referenceProperties"]["StarterGui"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        if let Some(p) = asked.into_iter().find(|p| p.ends_with("StyleSheet")) {
+            r["isolated"] = json!(false);
+            r["blocked"] = json!(format!("The current thread cannot read '{p}' (lacking capability RobloxScript)"));
+        }
     }
     if shared && kind == "apply" && u["retire"] == true {
         let old = root.unwrap();
@@ -9104,7 +9110,11 @@ fn land_allow_stale_lands_it_and_lists_it() {
 }
 
 fn omitted_shelf(name: &str) -> Landed {
-    // A plain folder with a part, no generated content or external references.
+    omitted_shelf_with(name, "Part")
+}
+
+fn omitted_shelf_with(name: &str, class: &str) -> Landed {
+    // A plain folder with one instance, no generated content or external references.
     let home = temp_home(name);
     let (repo, project) = land_repo(&home, "repo");
     register(&Copies::new(&home.join(".gate")), "a", Some(&repo));
@@ -9114,7 +9124,7 @@ fn omitted_shelf(name: &str) -> Landed {
         let mut p = copy.lock().unwrap();
         let ws = p.at("Workspace");
         let shelf = p.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Shelf"));
-        p.dom.insert(shelf, InstanceBuilder::new("Part").with_name("Sign"));
+        p.dom.insert(shelf, InstanceBuilder::new(class).with_name("Sign"));
     }
     let pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
     let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Shelf"]);
@@ -9180,6 +9190,22 @@ fn omitted_unit_verifies_removal_and_missing_root() {
         assert_eq!(row["outcome"], if remove {"removed"} else {"missing"});
         assert!(l.shared.lock().unwrap().unit_root("shelf").is_empty());
         assert!(record(&l.attrs)["world"]["units"]["shelf"].is_null());
+    }
+}
+
+/// StarterGui may point at a unit's StyleSheet in properties no plugin may read: gate can't tell.
+#[test]
+fn omitted_unit_with_a_style_sheet_isnt_removed() {
+    let l = omitted_shelf_with("retire-style-sheet", "StyleSheet");
+    let before = l.record_text();
+    for args in [&["--dry-run", "--remove-unit", "shelf"][..], &["--remove-unit", "shelf"]] {
+        let (code, v, _) = land(&l.r, &l.repo, "PC-A", args);
+        assert_eq!(code, 2, "{v}");
+        let row = &v["world"]["retirements"][0];
+        assert_eq!((row["status"].as_str(), row["outcome"].as_str()), (Some("unchanged"), Some("unresolved")), "{v}");
+        assert!(row["reason"].as_str().unwrap().contains("StyleSheet"), "{v}");
+        assert_eq!(l.record_text(), before);
+        assert_eq!(l.shared.lock().unwrap().unit_root("shelf").len(), 1);
     }
 }
 

@@ -19,6 +19,14 @@ pub struct Retirement {
     identity: String,
 }
 
+/// What StarterGui points at a StyleSheet with, and no plugin may read (RobloxScriptSecurity in
+/// Roblox's API dump). Every place has a StarterGui, so asking for these blocks every removal.
+/// They can hold nothing but a StyleSheet: a unit without one can't be what they point at.
+const UNREADABLE: [&str; 2] = [
+    "StudioDefaultStyleSheet",
+    "StudioInsertWidgetLayerCollectorAutoLinkStyleSheet",
+];
+
 pub struct Place<'a> {
     pub repo: &'a Repo,
     pub port: u16,
@@ -28,7 +36,7 @@ pub struct Place<'a> {
 impl Place<'_> {
     // The live stamp describes the merge result, which may include Studio edits.
     // Read the original object locally on both checks, even without mirror metadata.
-    fn git_fingerprint(&self, id: &str, stamp: &Stamp) -> Option<String> {
+    fn git_file(&self, id: &str, stamp: &Stamp) -> Option<Tree> {
         if !is_sha(&stamp.blob) {
             return None;
         }
@@ -44,7 +52,7 @@ impl Place<'_> {
         )
         .ok()?;
         let original = Tree::read(&bytes).ok()?;
-        (original.unit_id().as_deref() == Some(id)).then(|| original.fingerprint())
+        (original.unit_id().as_deref() == Some(id)).then_some(original)
     }
 
     fn job(&self, kind: &str, unit: Value, lease: &Value) -> Result<(u64, Value), String> {
@@ -70,9 +78,14 @@ impl Place<'_> {
         stamp: &Stamp,
         removing: bool,
     ) -> Result<(&'static str, String, Value), String> {
+        let original = self.git_file(id, stamp);
         let mut unit = json!({"id":id,"path":stamp.path,"retirement":true,"checkRemoval":removing});
         if removing {
-            unit["referenceProperties"] = json!(reference_properties());
+            // Only live content equal to the Git file is removed, so the file says what is in it.
+            let style_sheets = original
+                .as_ref()
+                .is_none_or(|t| t.nodes.iter().any(|n| n.class == "StyleSheet"));
+            unit["referenceProperties"] = json!(reference_properties(style_sheets));
         }
         let (job, r) = self.job("read", unit, &Value::Null)?;
         if r["retirement"] != true {
@@ -106,7 +119,7 @@ impl Place<'_> {
             return Err("cannot verify joints crossing the unit boundary".into());
         }
         let live = tree.fingerprint();
-        let status = match self.git_fingerprint(id, stamp) {
+        let status = match original.map(|t| t.fingerprint()) {
             None => "unverifiable",
             Some(original)
                 if live == original
@@ -223,7 +236,11 @@ impl Place<'_> {
 
 /// Reference properties declared on each known class, including inherited ones.
 /// Empty lists distinguish known classes without references from unknown classes.
-pub fn reference_properties() -> std::collections::BTreeMap<&'static str, Vec<&'static str>> {
+/// `style_sheets`: the unit holds one, so what no plugin may read (`UNREADABLE`) is asked for all
+/// the same, and the failed read refuses the removal.
+pub fn reference_properties(
+    style_sheets: bool,
+) -> std::collections::BTreeMap<&'static str, Vec<&'static str>> {
     use rbx_dom_weak::types::VariantType;
     use rbx_reflection::{DataType, PropertyKind, PropertySerialization, Scriptability};
     let db = super::tree::db();
@@ -242,6 +259,7 @@ pub fn reference_properties() -> std::collections::BTreeMap<&'static str, Vec<&'
                             }
                         ) && matches!(prop.scriptability, Scriptability::None))
                         && prop.name != "Parent"
+                        && (style_sheets || !UNREADABLE.contains(&prop.name))
                     {
                         props.push(prop.name);
                     }

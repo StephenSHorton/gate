@@ -300,7 +300,7 @@ fn plugin_copy_jobs_refuse_while_playing() {
 
 fn retirement_fixture(body: &str, name: &str) {
     let mut fixture = String::from("local referenceProperties = {\n");
-    for (class, props) in gate::world::retire::reference_properties() {
+    for (class, props) in gate::world::retire::reference_properties(false) {
         fixture.push_str(&format!("[{class:?}] = {{"));
         for prop in props {
             fixture.push_str(&format!("{prop:?},"));
