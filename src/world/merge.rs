@@ -1066,6 +1066,42 @@ mod tests {
         assert_eq!(m.ops[1]["keep"], json!(["c"]));
     }
 
+    /// Studio gives a script a new ScriptGuid whenever it is put in the place: by a land that
+    /// inserts or replaces it, too.
+    #[test]
+    fn a_scripts_new_guid_is_no_live_edit() {
+        let unit = |script: Option<(&str, &str)>| {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let root = dom.root_ref();
+            let m = dom.insert(root, InstanceBuilder::new("Model").with_name("M").with_property("Attributes", Attributes::new().with(GATE_ID, "m")));
+            if let Some((source, guid)) = script {
+                let s = InstanceBuilder::new("Script").with_name("Opener").with_property("Source", source).with_property("ScriptGuid", guid);
+                dom.insert(m, s.with_property("Attributes", Attributes::new().with(GATE_ID, "s")));
+            }
+            let mut out = vec![];
+            rbx_binary::to_writer(&mut out, &dom, &[m]).unwrap();
+            Tree::read(&out).unwrap().pruned()
+        };
+        let base = unit(Some(("print(1)", "{A}")));
+        assert!(base.nodes[1].props.contains_key("ScriptGuid"), "the file really holds one");
+        let kinds = |m: &Merge| m.ops.iter().filter_map(|o| o["op"].as_str().map(str::to_string)).collect::<Vec<_>>();
+        // the place's own script has the guid Studio gave it when an earlier land put it in
+        let live = unit(Some(("print(1)", "{B}")));
+        for (ours, want) in [(unit(Some(("print(2)", "{A}"))), "replace"), (unit(None), "delete")] {
+            let m = merge(&base, &ours, &live, &none);
+            assert!(m.conflicts.is_empty() && m.kept.is_empty(), "{:?} {:?}", m.conflicts, m.kept);
+            assert_eq!(kinds(&m), vec![want], "{:?}", m.ops);
+            // a person's edit to it still refuses
+            let m = merge(&base, &ours, &unit(Some(("print(3)", "{B}"))), &none);
+            assert_eq!((m.conflicts.len(), kinds(&m).len()), (1, 0), "{:?} {:?}", m.conflicts, m.ops);
+            assert!(m.conflicts[0].text.contains("Source") && !m.conflicts[0].text.contains("ScriptGuid"), "{:?}", m.conflicts);
+        }
+        // main built the same script again: nothing to land
+        let m = merge(&base, &unit(Some(("print(1)", "{C}"))), &live, &none);
+        assert!(m.ops.is_empty() && m.conflicts.is_empty() && m.kept.is_empty(), "{:?} {:?} {:?}", m.ops, m.conflicts, m.kept);
+        assert!(base.same_content(&live) && !base.same_content(&unit(Some(("print(2)", "{A}")))));
+    }
+
     #[test]
     fn a_replace_live_already_holds_is_not_planned_again() {
         // main changes Sign's class (a replace) and Lamp's colour; an earlier land wrote the

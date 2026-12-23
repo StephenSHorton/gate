@@ -36,9 +36,11 @@ pub fn derived_root(parent_class: &str, class: &str) -> bool {
 /// parts). Of a union (`PartOperation` and its subclasses): `OffCentered`, which Studio computes
 /// again when it opens a place. Of a `ProceduralModel`: `Dirty`, which Studio sets while it
 /// regenerates the model's parts (seen live 12-19: a land's insert read back with every model's
-/// `Dirty` false -> true). So they are no one's edit: merges, plans and change lists leave
+/// `Dirty` false -> true). Of a script: `ScriptGuid`, which Studio gives it anew whenever it is put
+/// in the place (seen live 12-23: a script one land had put in read as edited at the next, which
+/// refused to change it). So they are no one's edit: merges, plans and change lists leave
 /// them out. [`Tree::fingerprint`] (which lands stamp) keeps them; [`Tree::same_content`] doesn't.
-pub const CACHES: &[&str] = &["Dirty", "ModelMeshCFrame", "ModelMeshData", "ModelMeshSize", "OffCentered", "SlimHash", "SlimNormalizationData"];
+pub const CACHES: &[&str] = &["Dirty", "ModelMeshCFrame", "ModelMeshData", "ModelMeshSize", "OffCentered", "ScriptGuid", "SlimHash", "SlimNormalizationData"];
 
 /// Whether a property is one of the engine's [`CACHES`] (no class but those named there has
 /// properties of these names).
