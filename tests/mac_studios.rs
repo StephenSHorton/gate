@@ -23,6 +23,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const ROUTES: [&str; 2] = ["exec", "open"];
@@ -961,6 +962,41 @@ fn copy_rm_ignores_gates_studios_on_other_copies() {
     a.assert_lives();
     assert_eq!(home.gate(&["studio", "down", "a"]).0, 0);
     home.done();
+}
+
+/// For a moment macOS shows a process that starts or ends without its arguments. Counted as "may
+/// have any file open", another copy's Studio closing just then made `gate copy rm` refuse.
+#[test]
+fn a_studio_that_starts_or_ends_just_then_is_never_listed_without_its_arguments() {
+    let stop = AtomicBool::new(false);
+    let (bare, seen) = std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut fake = Command::new(fake_studio())
+                        .args(["/nowhere/gate-listed.rbxl", "--sleep-ms", "120000"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .unwrap();
+                    std::thread::sleep(Duration::from_millis(3));
+                    let _ = fake.kill();
+                    let _ = fake.wait();
+                }
+            });
+        }
+        let (start, mut bare, mut seen) = (Instant::now(), 0, 0);
+        while start.elapsed() < Duration::from_secs(2) {
+            let listed = sys::list_named(&fake_name()).unwrap_or_default();
+            bare += listed.iter().filter(|(_, args)| args.is_empty()).count();
+            seen += listed.iter().filter(|(_, args)| args.iter().any(|a| a.ends_with("gate-listed.rbxl"))).count();
+        }
+        stop.store(true, Ordering::Relaxed);
+        (bare, seen)
+    });
+    assert!(seen > 0, "the stand-ins never showed in the list");
+    assert_eq!(bare, 0, "listed without arguments, beside {seen} with them");
 }
 
 // --- Studio's lock beside the copy's file ---
