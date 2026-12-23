@@ -1891,6 +1891,12 @@ function Models.openInside(root: Instance): string?
 	return found:GetFullName() .. " is open in an editor in Studio; close it there, then push again"
 end
 
+-- The same for one op of a unit: what runs again (a land, push or merge) says that itself.
+function Models.openUnder(root: Instance): string?
+	local open = Models.openInside(root)
+	return if open then (string.gsub(open, ", then push again$", "")) else nil
+end
+
 -- `model` (design 4.6): the file's one root replaces what is at op.path whole, as a compare-and-
 -- swap of the old root's settled serialization (op.expect.fp), or lands where nothing is
 -- (op.expect null). Returns nil and {fp} or {warning} on success, else why.
@@ -3357,20 +3363,25 @@ local function weldedLoose(c: Instance): boolean
 	return false
 end
 
+-- When a child leaves, Studio keeps the order of the others only under a parent with at most this
+-- many children. Under one with more, the last child takes the freed slot.
+local ORDERED_CHILDREN = 20
+
 -- An `order` op: `parent`'s children named in `op.expect` (by GateId, in the order they are now)
 -- put in the order of `op.children` (the same ids), in the slots those ids hold now. The rest (a
--- person's instance without an id, what a generator made) stay where they are. Returns why not
+-- person's instance without an id, what a generator made) keep their slots. Returns why not
 -- (nothing moves then), else nil and, when it left the order as it is on purpose, why (the op
 -- counts as done). gate plans it three-way (src/world/merge.rs plan_order), so it never undoes a
--- person's reorder: anything else that moved the children since fails it.
-local function orderChildren(parent: Instance, op: any): (string?, string?)
+-- person's reorder: anything else that moved the children since fails it. `was`: the children
+-- before the job's first op.
+local function orderChildren(parent: Instance, op: any, was: { Instance }?): (string?, string?)
 	local want, expect = op.children, op.expect
 	if type(want) ~= "table" or type(expect) ~= "table" or #want ~= #expect then
 		return "the order op lists no children"
 	end
 	local named = {}
-	for _, g in expect do
-		named[tostring(g)] = true
+	for n, g in expect do
+		named[tostring(g)] = n
 	end
 	for _, g in want do
 		if not named[tostring(g)] then
@@ -3378,12 +3389,34 @@ local function orderChildren(parent: Instance, op: any): (string?, string?)
 		end
 	end
 	-- (a generated subtree is the generator's: never moved)
-	local kids, at, now = {}, {}, {}
+	local real, left = {}, {}
 	for _, c in parent:GetChildren() do
-		if derivedRoot(c) then
-			continue
+		if not derivedRoot(c) then
+			table.insert(real, c)
+			left[c] = true
 		end
-		table.insert(kids, c)
+	end
+	-- The children as the plan counts them: those there before the first op, in that order, then
+	-- those the ops put in, in the plan's. Studio's own order can't tell (ORDERED_CHILDREN).
+	local kids = {}
+	for _, c in was or real do
+		if left[c] then
+			left[c] = nil
+			table.insert(kids, c)
+		end
+	end
+	local came = {}
+	for _, c in real do
+		if left[c] then
+			table.insert(came, c)
+		end
+	end
+	table.sort(came, function(a, b)
+		return (named[gidOf(a) or ""] or math.huge) < (named[gidOf(b) or ""] or math.huge)
+	end)
+	table.move(came, 1, #came, #kids + 1, kids)
+	local at, now = {}, {}
+	for _, c in kids do
 		local g = gidOf(c)
 		if g and named[g] then
 			if at[g] then
@@ -3396,6 +3429,17 @@ local function orderChildren(parent: Instance, op: any): (string?, string?)
 	if table.concat(now, "\0") ~= table.concat(expect, "\0") then
 		return "its children were added, taken away or reordered meanwhile"
 	end
+	-- main's order may already stand: under many children a replaced one took the old one's slot
+	local stands = {}
+	for _, c in real do
+		local g = gidOf(c)
+		if g and named[g] then
+			table.insert(stands, g)
+		end
+	end
+	if table.concat(stands, "\0") == table.concat(want, "\0") then
+		return nil
+	end
 	local final, k = {}, 0
 	for _, c in kids do
 		local g = gidOf(c)
@@ -3407,10 +3451,13 @@ local function orderChildren(parent: Instance, op: any): (string?, string?)
 		end
 	end
 	-- A re-parent puts a child last, so the children that stay are the longest start of `final`
-	-- already in that order among `kids`; the rest go out and back in, in order.
+	-- already in that order; the rest go out and back in, in order. With more than ORDERED_CHILDREN
+	-- only those already in their slots can stay, and the last one after them: it is the one that
+	-- takes a freed slot, and every freed slot is behind theirs.
+	local many = #parent:GetChildren() > ORDERED_CHILDREN
 	local kept = 0
-	for _, c in kids do
-		if final[kept + 1] == c then
+	for n, c in real do
+		if final[kept + 1] == c and (not many or n == kept + 1 or n == #real) then
 			kept += 1
 		end
 	end
@@ -3422,6 +3469,13 @@ local function orderChildren(parent: Instance, op: any): (string?, string?)
 	for n = kept + 1, #final do
 		if weldedLoose(final[n]) then
 			return nil, "welded unanchored parts; child order left as is"
+		end
+	end
+	-- Studio closes the editor of a script that leaves the place, even for a moment
+	for n = kept + 1, #final do
+		local open = Models.openUnder(final[n])
+		if open then
+			return open
 		end
 	end
 	-- a Model's PrimaryPart is cleared when its part leaves the model, even for a moment
@@ -3437,10 +3491,20 @@ local function orderChildren(parent: Instance, op: any): (string?, string?)
 		end
 		a = here.Parent
 	end
+	-- all out before the first goes back, so that no freed slot changes the order they go back in
+	local ok, err = pcall(function()
+		for n = kept + 1, #final do
+			final[n].Parent = nil
+		end
+	end)
+	-- every one goes back, whatever happened to another; one that can't is what the reason names
 	for n = kept + 1, #final do
-		local c = final[n]
-		c.Parent = nil
-		c.Parent = parent
+		local okBack, errBack = pcall(function()
+			final[n].Parent = parent
+		end)
+		if not okBack then
+			ok, err = false, errBack
+		end
 	end
 	for _, x in primaries do
 		pcall(function()
@@ -3449,7 +3513,7 @@ local function orderChildren(parent: Instance, op: any): (string?, string?)
 			end
 		end)
 	end
-	return nil
+	return if ok then nil else "error: " .. cleanMessage(err)
 end
 
 -- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes,
@@ -3461,6 +3525,13 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 	local live = byGid(root)
 	local file = if ours then byGid(ours) else {}
 	local results = {}
+	-- the children of each parent to reorder, before the first op (see orderChildren)
+	local was: { [string]: { Instance } } = {}
+	for _, op in ops do
+		if op.op == "order" and live[op.gid] then
+			was[op.gid] = live[op.gid]:GetChildren()
+		end
+	end
 	-- The joints the ops can drag are off from before the first op until the references are
 	-- pointed again at the end: one whose part or attachment is (or is under) what a replace,
 	-- move or assembly op changes, or that such an op changes itself. On, one pulls its other part
@@ -3759,7 +3830,7 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 				end
 			end
 		elseif kind == "order" then
-			return orderChildren(inst, op)
+			return orderChildren(inst, op, was[op.gid])
 		elseif kind == "delete" then
 			if inst.ClassName ~= op.class or inst.Name ~= op.name or gidOf(inst.Parent) ~= op.parent then
 				return "changed in " .. here .. " meanwhile"
