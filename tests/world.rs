@@ -204,6 +204,8 @@ struct Place {
     /// Run once after the next whole-unit write, before the settled serialization: a person
     /// editing while gate reads the unit back.
     after_write: Vec<Hook>,
+    /// Runs once after the next code push: what Studio does with new code (a model rebuilt).
+    after_push: Vec<Hook>,
     /// The next finish (after a write) fails, as an upload that errors.
     fail_finish: bool,
     /// A plugin from before `pivot` ops.
@@ -212,6 +214,11 @@ struct Place {
     no_order: bool,
     /// A plugin from before merged terrain voxels (W8): its shared read lists no `terrainMerge`.
     no_terrain_merge: bool,
+    /// A plugin from before `removeUnits`: it says each time that it read another instance (as when
+    /// Studio's collector made it forget), and fails for a root that isn't the one thing at its path.
+    no_remove_units: bool,
+    /// As the plugin's `RefWalk.candidate`: the unit a retirement read found safe to remove.
+    candidate: Option<Value>,
     /// Units whose uploads arrive as bytes that aren't an rbxm (a reply gate can't read).
     garble: HashSet<String>,
     /// A plugin with feature `stampAfter`: a pull unit marked `stampAfter` isn't stamped, and a
@@ -453,6 +460,49 @@ fn gid_of(dom: &WeakDom, r: Ref) -> Option<String> {
     attr_str(dom, r, "GateId")
 }
 
+/// As the plugin's `pathProblem`: why no dot path names `r` alone (None: one does).
+fn path_problem(dom: &WeakDom, r: Ref) -> Option<String> {
+    let mut at = r;
+    while at != dom.root_ref() {
+        let i = dom.get_by_ref(at).unwrap();
+        let same = dom.get_by_ref(i.parent()).unwrap().children().iter().filter(|c| dom.get_by_ref(**c).unwrap().name == i.name).count();
+        if same > 1 {
+            return Some(format!("{same} instances are at {}", path_of(dom, at)));
+        }
+        at = i.parent();
+    }
+    None
+}
+
+/// As the plugin's live read: the references and joints out of the unit, and a warning for each
+/// one no sidecar can hold (no path names its target alone; a joint between parts without ids).
+fn named_ties(dom: &WeakDom, root: Ref) -> (Vec<Value>, Vec<Value>, Vec<String>) {
+    let inside: HashSet<Ref> = subtree(dom, root).into_iter().collect();
+    let (mut refs, joints, mut warnings) = (outside_refs(dom, root), outside_joints(dom, root), vec![]);
+    let mut joined = 0;
+    for r in scan(dom, root) {
+        if edge_joint(dom, &inside, r) {
+            joined += 1;
+            continue;
+        }
+        for (k, v) in &dom.get_by_ref(r).unwrap().properties {
+            let Variant::Ref(t) = v else { continue };
+            if t.is_none() || inside.contains(t) || dom.get_by_ref(*t).is_none() {
+                continue;
+            }
+            if let Some(why) = path_problem(dom, *t) {
+                let id = gid_of(dom, r);
+                refs.retain(|x| x["instance"].as_str() != id.as_deref() || x["property"] != k.as_str());
+                warnings.push(format!("{}.{k} -> {} isn't recorded: {why} (rename so the path names one instance)", path_of(dom, r), path_of(dom, *t)));
+            }
+        }
+    }
+    if joints.len() < joined {
+        warnings.push("a joint joins parts across the unit's edge but isn't recorded".into());
+    }
+    (refs, joints, warnings)
+}
+
 fn child_named(dom: &WeakDom, parent: Ref, name: &str) -> Option<Ref> {
     dom.get_by_ref(parent)?.children().iter().copied().find(|c| dom.get_by_ref(*c).unwrap().name == name)
 }
@@ -535,16 +585,18 @@ fn outside_joints(dom: &WeakDom, root: Ref) -> Vec<Value> {
         }
         let i = dom.get_by_ref(x).unwrap();
         let part = |p: &str| match i.properties.get(&ustr(p)) {
-            Some(Variant::Ref(t)) if t.is_none() => String::new(),
-            Some(Variant::Ref(t)) if inside.contains(t) => format!("gid:{}", gid_of(dom, *t).unwrap()),
-            Some(Variant::Ref(t)) => path_of(dom, *t),
-            _ => String::new(),
+            Some(Variant::Ref(t)) if t.is_none() => Some(String::new()),
+            Some(Variant::Ref(t)) if inside.contains(t) => gid_of(dom, *t).map(|g| format!("gid:{g}")),
+            Some(Variant::Ref(t)) => Some(path_of(dom, *t)),
+            _ => Some(String::new()),
         };
+        // (as the plugin: one between instances without ids isn't recorded)
+        let (Some(parent), Some(part0), Some(part1)) = (gid_of(dom, i.parent()), part("Part0"), part("Part1")) else { continue };
         let cf = |p: &str| match i.properties.get(&ustr(p)) {
             Some(Variant::CFrame(c)) => cf_json(c),
             _ => cf_json(&CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())),
         };
-        out.push(json!({"class": i.class.as_str(), "name": i.name, "parent": gid_of(dom, i.parent()).unwrap(), "part0": part("Part0"), "part1": part("Part1"), "c0": cf("C0"), "c1": cf("C1"), "enabled": true}));
+        out.push(json!({"class": i.class.as_str(), "name": i.name, "parent": parent, "part0": part0, "part1": part1, "c0": cf("C0"), "c1": cf("C1"), "enabled": true}));
     }
     out
 }
@@ -772,10 +824,13 @@ impl Place {
             before_apply: vec![],
             lose_apply: false,
             after_write: vec![],
+            after_push: vec![],
             fail_finish: false,
             no_pivot: false,
             no_order: false,
             no_terrain_merge: false,
+            no_remove_units: false,
+            candidate: None,
             garble: HashSet::new(),
             stamp_after: false,
             report: false,
@@ -944,6 +999,15 @@ impl Place {
                 }
                 self.dom.destroy(r);
                 self.entries.remove(&r);
+                json!({"ok": true})
+            }
+            "del" => {
+                let Some(r) = self.resolve_names(path, false) else { return json!({"ok": true}) };
+                match self.dom.get_by_ref(r).unwrap().properties.get(&ustr("Source")) {
+                    Some(Variant::String(s)) if op["expect"] == s.as_str() => {}
+                    _ => return fail("changed in Studio".into()),
+                }
+                self.dom.destroy(r);
                 json!({"ok": true})
             }
             "put" => {
@@ -1358,6 +1422,90 @@ struct JobCx<'a> {
     lease: &'a Value,
 }
 
+/// As the plugin's `RefWalk.lostMark`: whether what stands at the path of a unit nothing is marked
+/// as has half its mark, or a GateId on it or right under it that isn't another unit's.
+fn lost_mark(dom: &WeakDom, id: &str, path: &str) -> bool {
+    let Some(at) = resolve_path(dom, path) else { return false };
+    let mark = |r: Ref| attr_str(dom, r, "GateUnit");
+    if mark(at).is_some_and(|m| !m.is_empty() && m != id) {
+        return false;
+    }
+    let ids = |r: Ref| gid_of(dom, r).is_some();
+    mark(at).is_some() || tags_of(dom, at).iter().any(|t| t == "GateUnit") || ids(at) || dom.get_by_ref(at).unwrap().children().iter().any(|c| ids(*c) && mark(*c).is_none())
+}
+
+/// As the plugin's `RefWalk.blockRemoval`: why the unit at `root` may not go (None: it may).
+fn block_removal(p: &Place, root: Ref, u: &Value) -> Option<String> {
+    let class = |r: Ref| p.dom.get_by_ref(r).unwrap().class.to_string();
+    let at = |r: Ref| path_of(&p.dom, r);
+    let path = u["path"].as_str().unwrap();
+    let twice = path_problem(&p.dom, root);
+    if p.unit_root(u["id"].as_str().unwrap()) != [root] || at(root) != path || twice.is_some() {
+        let twice = twice.filter(|_| at(root) == path).map(|w| format!("{w}: rename all but one"));
+        return twice.or_else(|| Some(format!("it isn't the one thing at {path} any more (moved or renamed): put it back")));
+    }
+    if gid_of(&p.dom, root).is_none() || derived_root(&p.dom, root) {
+        return Some("it has no GateId, or stands where gate removes nothing (a service, or something generated)".into());
+    }
+    if let Some(open) = p.open_inside(root) {
+        return Some(open.replace("then push again", "then land again"));
+    }
+    if let Some(made) = copy_made(p, root).first() {
+        return Some(format!("it holds content that isn't uploaded, so Git can't have it: {}", made["path"].as_str().unwrap()));
+    }
+    let all = subtree(&p.dom, root);
+    for r in &all {
+        if *r != root && attr_str(&p.dom, *r, "GateUnit").is_some() {
+            return Some(format!("another unit's root is in it: {}. Move that one out first, then land again", at(*r)));
+        }
+        if class(*r) == "StyleSheet" {
+            return Some(format!("it holds a StyleSheet ({}), and Studio lets no plugin see whether StarterGui uses it", at(*r)));
+        }
+    }
+    // what a model generated has no ids of its own, and goes only while the model names a Generator
+    let mut ids: HashMap<String, Ref> = HashMap::new();
+    for r in scan(&p.dom, root) {
+        let Some(id) = gid_of(&p.dom, r) else { return Some(format!("{} has no GateId, so Git doesn't have it", at(r))) };
+        if let Some(first) = ids.get(&id) {
+            let first = if at(*first) == at(r) { "another of that name".to_string() } else { at(*first) };
+            return Some(format!("{} has the GateId of {first}, so Git has only one of them", at(r)));
+        }
+        let i = p.dom.get_by_ref(r).unwrap();
+        let named = matches!(i.properties.get(&ustr("Generator")), Some(Variant::Ref(t)) if t.is_some());
+        let parts = i.children().iter().any(|c| derived_root(&p.dom, *c) && !p.dom.get_by_ref(*c).unwrap().children().is_empty());
+        if class(r) == "ProceduralModel" && !named && parts {
+            return Some(format!("{} has generated parts but no Generator: nothing would make them again, and gate can't tell whether someone changed them", at(r)));
+        }
+        ids.insert(id, r);
+    }
+    let inside: HashSet<Ref> = all.into_iter().collect();
+    for holder in subtree(&p.dom, p.dom.root_ref()).into_iter().skip(1) {
+        let class = class(holder);
+        let Some(names) = u["referenceProperties"][&class].as_array() else {
+            return Some(format!("{} is a {class}, a class this gate doesn't know, so it can't tell whether that uses the unit (a newer gate may)", at(holder)));
+        };
+        for (k, v) in &p.dom.get_by_ref(holder).unwrap().properties {
+            let Variant::Ref(to) = v else { continue };
+            if to.is_none() || p.dom.get_by_ref(*to).is_none() || inside.contains(&holder) == inside.contains(to) || !names.iter().any(|n| n == k.as_str()) {
+                continue;
+            }
+            if inside.contains(to) {
+                return Some(format!("{}.{k} points into the unit, at {}", at(holder), at(*to)));
+            }
+            if !(class == "ProceduralModel" && k.as_str() == "Generator") {
+                return Some(format!("{}.{k} points out of the unit, at {}", at(holder), at(*to)));
+            }
+        }
+    }
+    // Every place has a StarterGui, and Studio lets no plugin read these two of it.
+    let asked = u["referenceProperties"]["StarterGui"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    if let Some(n) = asked.into_iter().find(|n| n.ends_with("StyleSheet")) {
+        return Some(format!("StarterGui.{n} can't be read, so gate can't tell whether it uses the unit: The current thread cannot read '{n}' (lacking capability RobloxScript)"));
+    }
+    let (_, joints, warnings) = named_ties(&p.dom, root);
+    joints.first().map(|j| format!("joint {} ties it to a part outside the unit", j["name"].as_str().unwrap())).or(warnings.into_iter().next())
+}
+
 fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
     let JobCx { base, session, job, kind, place, shared, .. } = *cx;
     let id = u["id"].as_str().unwrap();
@@ -1367,26 +1515,67 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
     let mut r = json!({"unit": id});
     let mut root = marked.first().copied();
     if shared && kind == "read" && u["retirement"] == true {
-        if root.is_none() && resolve_path(&p.dom, path).is_none() {
-            return json!({"unit":id,"found":false,"retirement":true});
-        }
         r["retirement"] = json!(true);
-        r["identity"] = json!(format!("{root:?}"));
-        r["warnings"] = json!([]);
-        r["isolated"] = json!(marked.len() == 1 && u["referenceProperties"]["Sound"].is_array());
-        // Every place has a StarterGui, and Studio lets no plugin read these two of it.
-        let asked = u["referenceProperties"]["StarterGui"].as_array().into_iter().flatten().filter_map(Value::as_str);
-        if let Some(p) = asked.into_iter().find(|p| p.ends_with("StyleSheet")) {
-            r["isolated"] = json!(false);
-            r["blocked"] = json!(format!("The current thread cannot read '{p}' (lacking capability RobloxScript)"));
+        // as `findUnit`: the one instance with its mark, else what is at the path, in words
+        let at = match marked[..] {
+            [one] => one,
+            [] => {
+                r["found"] = json!(false);
+                if !p.no_remove_units {
+                    r["lostMark"] = json!(lost_mark(&p.dom, u["id"].as_str().unwrap(), path));
+                }
+                if let Some(other) = resolve_path(&p.dom, path) {
+                    r["why"] = json!(match attr_str(&p.dom, other, "GateUnit") {
+                        Some(u) => format!("{path} is marked as unit {u}, not {id}"),
+                        None => format!("the instance at {path} isn't marked as unit {id} yet: gate world pull {id} marks it and pulls it"),
+                    });
+                }
+                return r;
+            }
+            _ => {
+                let paths: Vec<String> = marked.iter().map(|r| path_of(&p.dom, *r)).collect();
+                r["found"] = json!(false);
+                r["why"] = json!(format!("several instances are marked as unit {id} ({}): remove the extra ones (or their GateUnit tag)", paths.join(", ")));
+                return r;
+            }
+        };
+        if p.no_remove_units {
+            if path_of(&p.dom, at) != path || path_problem(&p.dom, at).is_some() {
+                return json!({"unit": id, "error": "user_Gate.server.lua:4649: ambiguous or moved retirement root"});
+            }
+            r["identity"] = json!(format!("{at:?} in job {job}"));
+            r["isolated"] = json!(true);
+        } else {
+            r["identity"] = json!(format!("{at:?}"));
+            if u["checkRemoval"] == true {
+                // (the plugin passes it over when it looks at what other repositories landed)
+                if !u["record"].as_str().is_some_and(|k| cx.attrs.unwrap().lock().unwrap().contains_key(k)) {
+                    return json!({"unit": id, "error": format!("gate didn't say which landed record is its own: {u}")});
+                }
+                let blocked = block_removal(&p, at, u);
+                r["isolated"] = json!(blocked.is_none());
+                p.candidate = blocked.is_none().then(|| u.clone());
+                if let Some(why) = blocked {
+                    r["blocked"] = json!(why);
+                }
+            }
         }
     }
     if shared && kind == "apply" && u["retire"] == true {
         let old = root.unwrap();
-        if u["identity"] != format!("{root:?}") || u["expectFp"] != fingerprint(&serialize(&p.dom, old)) {
-            return json!({"unit":id,"error":"root changed before removal"});
+        let Some(read) = p.candidate.take().filter(|c| c["id"] == id && u["identity"] == format!("{old:?}")) else {
+            return json!({"unit": id, "error": "another instance stands there than the one gate read"});
+        };
+        if u["expectFp"] != fingerprint(&serialize(&p.dom, old)) {
+            return json!({"unit": id, "error": "it was changed right after gate read it"});
         }
-        assert!(cx.lease["record"].is_string());
+        if let Some(why) = block_removal(&p, old, &read) {
+            return json!({"unit": id, "error": why});
+        }
+        let own = format!("GateLanded_{}", cx.lease["name"].as_str().unwrap().strip_prefix("GateLandLease_").unwrap());
+        if cx.attrs.unwrap().lock().unwrap().get(&own).map(String::as_str) != cx.lease["record"].as_str() {
+            return json!({"unit": id, "error": "the place's landed record changed meanwhile"});
+        }
         p.dom.destroy(old);
         return json!({"unit":id,"removed":true});
     }
@@ -1584,11 +1773,12 @@ fn sidecars(p: &Place, root: Ref, u: &Value, shared: bool, adopt: bool) -> (Vec<
     for x in u["oldRefs"].as_array().into_iter().flatten() {
         let (inst, prop, target) = (x["instance"].as_str().unwrap(), x["property"].as_str().unwrap(), x["target"].as_str().unwrap());
         let Some(h) = ids.get(inst).copied() else { continue };
-        let empty = match p.dom.get_by_ref(h).unwrap().properties.get(&ustr(prop)) {
-            Some(Variant::Ref(t)) => t.is_none() || p.dom.get_by_ref(*t).is_none(),
-            _ => true,
+        let (empty, dangling) = match p.dom.get_by_ref(h).unwrap().properties.get(&ustr(prop)) {
+            Some(Variant::Ref(t)) => (t.is_none() || p.dom.get_by_ref(*t).is_none(), t.is_some()),
+            _ => (true, false),
         };
-        if empty && resolve_path(&p.dom, target).is_none() {
+        // (a dropped unit's still names the instance that went, whatever has its place now)
+        if empty && ((u["retirement"] == true && dangling) || resolve_path(&p.dom, target).is_none()) {
             refs.push(x.clone());
             warnings.push(format!("{}.{prop}: kept the recorded reference to {target}, which isn't in {place}", path_of(&p.dom, h)));
         }
@@ -1661,7 +1851,11 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     let budget = cx.live.map(|l| &l["budget"]).filter(|b| b.is_object());
     if shared {
         if !p.no_pivot {
-            r["features"] = if p.no_order { json!(["pivot"]) } else { json!(["pivot", "order", "unuploaded"]) };
+            let mut can = if p.no_order { vec!["pivot"] } else { vec!["pivot", "order", "unuploaded"] };
+            if !p.no_remove_units {
+                can.push("removeUnits");
+            }
+            r["features"] = json!(can);
         }
         // as the plugin: over the budget's instance count a live read doesn't serialize
         // (every instance that serializes, derived subtrees too)
@@ -1677,6 +1871,15 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
         }
         if cx.live.is_some() {
             r["joints"] = json!(outside_joints(&p.dom, root));
+        }
+        if u["retirement"] == true {
+            let (mut refs, _, warnings) = named_ties(&p.dom, root);
+            if !p.no_remove_units {
+                let (all, _, _) = sidecars(&p, root, u, true, false);
+                let plain = outside_refs(&p.dom, root);
+                refs.extend(all.into_iter().filter(|x| !plain.contains(x)));
+            }
+            (r["refs"], r["warnings"]) = (json!(refs), json!(warnings));
         }
     } else if kind == "read" && u["byPath"] == true {
         let (all, all_joints, _) = sidecars(&p, root, u, false, false);
@@ -2406,6 +2609,12 @@ impl Plugin {
                     }
                     None => out["ops"].as_array().unwrap().iter().map(|_| json!({"ok": true})).collect(),
                 };
+                if out.get("world").is_none() {
+                    let mut p = place.lock().unwrap();
+                    for h in std::mem::take(&mut p.after_push) {
+                        h(&mut p);
+                    }
+                }
                 post_report(&base, &session, &place);
                 post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
             }
@@ -9114,7 +9323,12 @@ fn omitted_shelf(name: &str) -> Landed {
 }
 
 fn omitted_shelf_with(name: &str, class: &str) -> Landed {
-    // A plain folder with one instance, no generated content or external references.
+    omitted_units(name, &["Shelf"], class)
+}
+
+/// `folders` landed as units, each a plain one with a single instance of `class` (nothing
+/// generated, no references out), then dropped by main; the land of that commit was `--code-only`.
+fn omitted_units(name: &str, folders: &[&str], class: &str) -> Landed {
     let home = temp_home(name);
     let (repo, project) = land_repo(&home, "repo");
     register(&Copies::new(&home.join(".gate")), "a", Some(&repo));
@@ -9123,12 +9337,16 @@ fn omitted_shelf_with(name: &str, class: &str) -> Landed {
     {
         let mut p = copy.lock().unwrap();
         let ws = p.at("Workspace");
-        let shelf = p.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Shelf"));
-        p.dom.insert(shelf, InstanceBuilder::new(class).with_name("Sign"));
+        for name in folders {
+            let folder = p.dom.insert(ws, InstanceBuilder::new("Folder").with_name(*name));
+            p.dom.insert(folder, InstanceBuilder::new(class).with_name("Sign"));
+        }
     }
     let pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
-    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Shelf"]);
-    assert_eq!(code, 0, "{v}");
+    for name in folders {
+        let (code, v, _) = cli(&r, &repo, &["world", "add", &format!("Workspace.{name}")]);
+        assert_eq!(code, 0, "{v}");
+    }
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-qm", "shelf"]);
     let shared = Arc::new(Mutex::new(Place::new()));
@@ -9157,20 +9375,197 @@ fn omitted_unit_blocks_empty_plan_and_preserves_edits() {
         assert_eq!(row["unit"], "shelf", "{v}");
         row.clone()
     };
-    assert_eq!(run(&["--dry-run"], 2)["status"], "unchanged");
+    let asked = run(&["--dry-run"], 2);
+    assert_eq!((asked["status"].as_str(), asked["reason"].as_str()), (Some("unchanged"), Some("choose --preserve-unit shelf or --remove-unit shelf")));
     assert_eq!(l.record_text(), before);
     assert_eq!(run(&["--partial","--force"], 2)["outcome"], "unresolved");
-    let root = l.shared.lock().unwrap().at("Workspace.Shelf");
-    l.shared.lock().unwrap().dom.get_by_ref_mut(root).unwrap().name = "Moved".into();
-    assert_eq!(run(&["--dry-run","--remove-unit","shelf"], 2)["status"], "unverifiable");
-    l.shared.lock().unwrap().dom.get_by_ref_mut(root).unwrap().name = "Shelf".into();
     l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10,20,30)));
     let edited = l.shared.lock().unwrap().unit_bytes("shelf");
-    assert_eq!(run(&["--remove-unit","shelf"], 2)["status"], "edited");
+    let why = l.kept("edited");
+    assert!(why.starts_with("it differs from what landed: Shelf.Sign: Color"), "{why}");
+    // what else would keep it comes first
+    let (ws, shelf, sign) = (p_at(&l.shared, "Workspace"), p_at(&l.shared, "Workspace.Shelf"), p_at(&l.shared, "Workspace.Shelf.Sign"));
+    let link = l.shared.lock().unwrap().dom.insert(ws, InstanceBuilder::new("ObjectValue").with_name("Link").with_property("Value", sign));
+    let why = l.kept("edited");
+    assert!(why.starts_with("it differs from what landed: Workspace.Link.Value points into the unit, at Workspace.Shelf.Sign; Shelf.Sign: Color"), "{why}");
+    l.shared.lock().unwrap().dom.destroy(link);
+    // a part of theirs, and a copy of one of Git's: each said once
+    let id = gid_of(&l.shared.lock().unwrap().dom, sign).unwrap();
+    for (gid, words) in [(None, "Shelf.New [Part]: new, without a GateId, so Git doesn't have it"), (Some(id), "landed: Shelf.Sign [Part]: there more than once; Shelf.Sign: Color")] {
+        let new = {
+            let mut p = l.shared.lock().unwrap();
+            let new = p.dom.insert(shelf, InstanceBuilder::new("Part").with_name("New"));
+            set_attr(&mut p.dom, new, "GateId", gid.map(Variant::String));
+            new
+        };
+        let why = l.kept("edited");
+        assert!(why.starts_with("it differs from what landed: Shelf.Sign") && why.contains("Shelf.Sign: Color") && why.contains(words), "{why}");
+        assert!(!["removed", "pull gives", "Workspace."].iter().any(|w| why.contains(w)), "{why}");
+        l.shared.lock().unwrap().dom.destroy(new);
+    }
     assert_eq!(l.record_text(), before);
     assert_eq!(run(&["--preserve-unit","shelf"], 0)["outcome"], "preserved");
     assert_eq!(l.shared.lock().unwrap().unit_bytes("shelf"), edited);
     assert!(record(&l.attrs)["world"]["units"]["shelf"].is_null());
+}
+
+/// Letting go of a unit needs only its mark, wherever it stands and whatever is tied to it. The
+/// same unit isn't removed, and the reason says what is in the way.
+#[test]
+fn a_unit_is_let_go_wherever_it_stands() {
+    let l = omitted_shelf("retire-let-go");
+    let (text, _) = l.record_text();
+    let ws = p_at(&l.shared, "Workspace");
+    let folder = |p: &mut Place, name: &str| p.dom.insert(ws, InstanceBuilder::new("Folder").with_name(name));
+    type Change<'a> = Box<dyn Fn(&mut Place) -> Vec<Ref> + 'a>;
+    let rename = |p: &mut Place, from: &str, to: &str| {
+        let r = p.at(from);
+        p.dom.get_by_ref_mut(r).unwrap().name = to.into();
+    };
+    // (what is wrong, the reason, the change and what it added)
+    let cases: Vec<(&str, &str, Change)> = vec![
+        ("edited", "it differs from what landed: it stands at Workspace.Moved now, not at Workspace.Shelf", Box::new(|p| {
+            rename(p, "Workspace.Shelf", "Moved");
+            vec![]
+        })),
+        ("unchanged", "2 instances are at Workspace.Shelf: rename all but one", Box::new(|p| vec![folder(p, "Shelf")])),
+        ("unverifiable", "several instances are marked as unit shelf (Workspace.Shelf, Workspace.Twin)", Box::new(|p| {
+            let twin = folder(p, "Twin");
+            set_attr(&mut p.dom, twin, "GateUnit", Some(Variant::String("shelf".into())));
+            p.dom.get_by_ref_mut(twin).unwrap().properties.insert(ustr("Tags"), Variant::Tags(Tags::from(vec!["GateUnit".to_string()])));
+            vec![twin]
+        })),
+        // a reference no path names is the first thing the reason says: the rest only shows it gone
+        ("edited", "it differs from what landed: Workspace.Shelf.Link.Value -> Workspace.Post isn't recorded: 2 instances are at Workspace.Post", Box::new(|p| {
+            let posts = [folder(p, "Post"), folder(p, "Post")];
+            let shelf = p.at("Workspace.Shelf");
+            let link = p.dom.insert(shelf, InstanceBuilder::new("ObjectValue").with_name("Link").with_property("Value", posts[0]));
+            vec![link, posts[0], posts[1]]
+        })),
+    ];
+    for (status, words, change) in cases {
+        let added = change(&mut l.shared.lock().unwrap());
+        let (code, row) = l.remove(&[]);
+        assert_eq!((code, row["status"].as_str(), row["outcome"].as_str()), (2, Some(status), Some("unresolved")), "{row}");
+        assert!(row["reason"].as_str().unwrap().starts_with(words), "{row}");
+        let (stand, whole) = { let p = l.shared.lock().unwrap(); (p.unit_root("shelf"), subtree(&p.dom, p.dom.root_ref()).len()) };
+        let (code, v, _) = land(&l.r, &l.repo, "PC-A", &["--preserve-unit", "shelf"]);
+        assert_eq!((code, v["world"]["retirements"][0]["outcome"].as_str()), (0, Some("preserved")), "{v}");
+        assert!(record(&l.attrs)["world"]["units"]["shelf"].is_null());
+        // back to how it landed, stamp and all, for the next one
+        let mut p = l.shared.lock().unwrap();
+        assert_eq!((p.unit_root("shelf"), subtree(&p.dom, p.dom.root_ref()).len()), (stand, whole), "letting go wrote");
+        added.into_iter().for_each(|r| p.dom.destroy(r));
+        if resolve_path(&p.dom, "Workspace.Shelf").is_none() {
+            rename(&mut p, "Workspace.Moved", "Shelf");
+        }
+        *l.attrs.lock().unwrap().iter_mut().find(|(k, _)| k.starts_with("GateLanded_")).unwrap().1 = text.clone();
+    }
+    l.gone();
+}
+
+/// A joint to a part outside is in no file of the unit: only a look at the place shows it.
+#[test]
+fn a_joint_to_a_part_outside_keeps_the_unit() {
+    let l = omitted_shelf("retire-joint");
+    let weld = {
+        let mut p = l.shared.lock().unwrap();
+        let (sign, ws) = (p.at("Workspace.Shelf.Sign"), p.at("Workspace"));
+        let post = p.dom.insert(ws, InstanceBuilder::new("Part").with_name("Post"));
+        p.dom.insert(sign, InstanceBuilder::new("Weld").with_name("Weld").with_property("Part0", sign).with_property("Part1", post))
+    };
+    assert_eq!(l.kept("unchanged"), "Workspace.Shelf.Sign.Weld has no GateId, so Git doesn't have it");
+    set_attr(&mut l.shared.lock().unwrap().dom, weld, "GateId", Some(Variant::String("weld".into())));
+    assert_eq!(l.kept("unchanged"), "Workspace.Shelf.Sign.Weld.Part1 points out of the unit, at Workspace.Post");
+    l.shared.lock().unwrap().dom.destroy(weld);
+    l.gone();
+}
+
+/// A unit someone deleted by hand is settled by any land. Something else at its path stays.
+#[test]
+fn a_unit_deleted_by_hand_is_settled_and_its_namesake_stays() {
+    let l = omitted_shelf("retire-by-hand");
+    {
+        let mut p = l.shared.lock().unwrap();
+        let (old, ws) = (p.at("Workspace.Shelf"), p.at("Workspace"));
+        p.dom.destroy(old);
+        p.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Shelf"));
+    }
+    let (code, row) = l.remove(&[]);
+    assert_eq!((code, row["status"].as_str(), row["outcome"].as_str()), (2, Some("missing"), Some("unresolved")), "{row}");
+    let why = row["reason"].as_str().unwrap();
+    assert!(why.contains("nothing in the place carries this unit's mark any more") && why.contains("Land without --remove-unit shelf"), "{why}");
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    assert_eq!((code, v["world"]["retirements"][0]["outcome"].as_str()), (0, Some("missing")), "{v}");
+    assert!(record(&l.attrs)["world"]["units"]["shelf"].is_null());
+    assert!(resolve_path(&l.shared.lock().unwrap().dom, "Workspace.Shelf").is_some(), "gate deleted something it never landed");
+}
+
+/// Cleaning up tags or attributes takes a unit's mark off: gate can't be sure of it then, so it
+/// neither deletes it nor lets go of it by itself, as it does for one that is gone.
+#[test]
+fn a_unit_that_lost_its_mark_waits_for_a_word() {
+    let l = omitted_shelf("retire-lost-mark");
+    let shelf = p_at(&l.shared, "Workspace.Shelf");
+    let mark = |p: &mut Place, tag: bool, unit: bool| {
+        let tags = if tag { vec!["GateUnit".to_string()] } else { vec![] };
+        p.dom.get_by_ref_mut(shelf).unwrap().properties.insert(ustr("Tags"), Variant::Tags(Tags::from(tags)));
+        set_attr(&mut p.dom, shelf, "GateUnit", unit.then(|| Variant::String("shelf".into())));
+    };
+    let before = l.record_text();
+    for (unit, args) in [(true, &[][..]), (false, &[]), (false, &["--remove-unit", "shelf"])] {
+        mark(&mut l.shared.lock().unwrap(), false, unit);
+        let (code, v, _) = land(&l.r, &l.repo, "PC-A", args);
+        let row = &v["world"]["retirements"][0];
+        assert_eq!((code, row["status"].as_str(), row["outcome"].as_str()), (2, Some("unverifiable"), Some("unresolved")), "{v}");
+        let why = row["reason"].as_str().unwrap();
+        assert!(why.starts_with("what stands at Workspace.Shelf looks like it, but has lost the mark") && why.ends_with("or keep it with --preserve-unit shelf"), "{why}");
+        assert_eq!(l.record_text(), before);
+    }
+    // put back, it goes
+    let text = before.0.clone();
+    mark(&mut l.shared.lock().unwrap(), true, true);
+    l.gone();
+    *l.attrs.lock().unwrap().iter_mut().find(|(k, _)| k.starts_with("GateLanded_")).unwrap().1 = text;
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    assert_eq!((code, v["world"]["retirements"][0]["outcome"].as_str()), (0, Some("missing")), "{v}");
+}
+
+/// Main lands another unit where the dropped one still stands: the reason names it, and once a
+/// person deleted the old one by hand, one land settles both.
+#[test]
+fn a_dropped_unit_in_the_way_of_a_new_one_is_deleted_by_hand() {
+    let l = omitted_shelf("retire-overlap");
+    {
+        let mut p = l.copy.lock().unwrap();
+        let old = p.at("Workspace.Shelf");
+        p.dom.destroy(old);
+        let ws = p.at("Workspace");
+        let shelf = p.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Shelf"));
+        p.dom.insert(shelf, InstanceBuilder::new("Folder").with_name("Rack"));
+    }
+    let (code, v, _) = cli(&l.r, &l.repo, &["world", "add", "Workspace.Shelf.Rack"]);
+    assert_eq!(code, 0, "{v}");
+    git(&l.repo, &["add", "-A"]);
+    git(&l.repo, &["commit", "-qm", "rack"]);
+    for flag in ["--remove-unit", "--preserve-unit"] {
+        let (code, v, _) = land(&l.r, &l.repo, "PC-A", &["--dry-run", flag, "shelf"]);
+        let row = &v["world"]["retirements"][0];
+        assert_eq!((code, row["outcome"].as_str()), (2, Some("unresolved")), "{v}");
+        let why = row["reason"].as_str().unwrap();
+        assert!(why.starts_with("main has unit rack at Workspace.Shelf.Rack: at, above or under this one's path. Delete this one by hand"), "{why}");
+        assert!(why.ends_with("land once without rack in world/units.json and with --remove-unit shelf, then add it again"), "{why}");
+    }
+    {
+        let mut p = l.shared.lock().unwrap();
+        let (old, ws) = (p.at("Workspace.Shelf"), p.at("Workspace"));
+        p.dom.destroy(old);
+        p.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Shelf"));
+    }
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    assert_eq!((code, v["world"]["retirements"][0]["outcome"].as_str(), unit_state(&v, "rack")["state"].as_str()), (0, Some("missing"), Some("inserted")), "{v}");
+    let units = record(&l.attrs)["world"]["units"].clone();
+    assert!(units["shelf"].is_null() && units["rack"].is_object(), "{units}");
 }
 
 #[test]
@@ -9197,16 +9592,445 @@ fn omitted_unit_verifies_removal_and_missing_root() {
 #[test]
 fn omitted_unit_with_a_style_sheet_isnt_removed() {
     let l = omitted_shelf_with("retire-style-sheet", "StyleSheet");
-    let before = l.record_text();
-    for args in [&["--dry-run", "--remove-unit", "shelf"][..], &["--remove-unit", "shelf"]] {
-        let (code, v, _) = land(&l.r, &l.repo, "PC-A", args);
-        assert_eq!(code, 2, "{v}");
-        let row = &v["world"]["retirements"][0];
-        assert_eq!((row["status"].as_str(), row["outcome"].as_str()), (Some("unchanged"), Some("unresolved")), "{v}");
-        assert!(row["reason"].as_str().unwrap().contains("StyleSheet"), "{v}");
-        assert_eq!(l.record_text(), before);
-        assert_eq!(l.shared.lock().unwrap().unit_root("shelf").len(), 1);
+    let why = l.kept("unchanged");
+    assert!(why.starts_with("it holds a StyleSheet (Workspace.Shelf.Sign)"), "{why}");
+}
+
+impl Landed {
+    /// Main stops declaring the shelf (with what else changed in the worktree, committed too).
+    fn omit(self) -> Landed {
+        std::fs::write(self.repo.join("world/units.json"), "[]").unwrap();
+        git(&self.repo, &["add", "-A"]);
+        git(&self.repo, &["commit", "-qm", "omit shelf"]);
+        self
     }
+
+    /// `gate land --remove-unit shelf`: the exit code and the unit's row, which is the only one.
+    fn remove(&self, args: &[&str]) -> (i32, Value) {
+        let (code, v, _) = land(&self.r, &self.repo, "PC-A", &[&["--remove-unit", "shelf"], args].concat());
+        let rows = v["world"]["retirements"].as_array().unwrap_or_else(|| panic!("{v}"));
+        assert_eq!(rows.len(), 1, "{v}");
+        (code, rows[0].clone())
+    }
+
+    /// A removal gate refuses: nothing written, the unit and its stamp as they were. Its reason.
+    fn kept(&self, status: &str) -> String {
+        let (before, bytes) = (self.record_text(), self.shared.lock().unwrap().unit_bytes("shelf"));
+        let mut why = String::new();
+        for args in [&["--dry-run"][..], &[]] {
+            let (code, row) = self.remove(args);
+            assert_eq!((code, row["status"].as_str(), row["outcome"].as_str()), (2, Some(status), Some("unresolved")), "{row}");
+            assert_eq!(self.record_text(), before);
+            assert!(self.shared.lock().unwrap().unit_bytes("shelf") == bytes, "the unit changed: {row}");
+            why = row["reason"].as_str().unwrap().to_string();
+        }
+        why
+    }
+
+    /// A removal that goes through: only the unit is gone, and its stamp.
+    fn gone(&self) {
+        let paths = |unit: bool| {
+            let p = self.shared.lock().unwrap();
+            let inside: HashSet<Ref> = p.unit_root("shelf").into_iter().flat_map(|r| subtree(&p.dom, r)).collect();
+            subtree(&p.dom, p.dom.root_ref()).into_iter().filter(|r| unit || !inside.contains(r)).map(|r| path_of(&p.dom, r)).collect::<Vec<_>>()
+        };
+        let (all, rest) = (paths(true), paths(false));
+        assert!(all.len() > rest.len());
+        let (code, row) = self.remove(&["--dry-run"]);
+        assert_eq!((code, row["status"].as_str(), row["outcome"].as_str()), (0, Some("unchanged"), Some("planned")), "{row}");
+        assert_eq!(paths(true), all, "a dry run wrote");
+        let (code, row) = self.remove(&[]);
+        assert_eq!((code, row["outcome"].as_str()), (0, Some("removed")), "{row}");
+        assert_eq!(paths(true), rest);
+        assert!(record(&self.attrs)["world"]["units"]["shelf"].is_null());
+    }
+}
+
+#[test]
+fn a_removed_unit_takes_what_its_model_generated_with_it() {
+    let l = landed_shelf("retire-generated", SHARED_FEATURES).omit();
+    // the boards were never compared: a regeneration may have made others
+    {
+        let mut p = l.shared.lock().unwrap();
+        let shelf = p.at("Workspace.Shelf");
+        shift_generated(&mut p.dom, shelf, Vector3::new(0.0, 5.0, 0.0));
+    }
+    l.gone();
+}
+
+/// Main drops a unit and the script that built it in one commit: the code push deletes the script
+/// first, so the model points at nothing in the place by the time the unit goes.
+#[test]
+fn a_unit_and_its_generator_dropped_together_go_in_one_land() {
+    let home = temp_home("retire-with-generator");
+    let (repo, project) = land_repo(&home, "repo");
+    std::fs::write(repo.join("out/Shelf.luau"), "return {}\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "shelf generator"]);
+    register(&Copies::new(&home.join(".gate")), "a", Some(&repo));
+    let r = start(&home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = copy.lock().unwrap();
+        let root = p.dom.root_ref();
+        let rs = p.dom.insert(root, InstanceBuilder::new("Folder").with_name("ReplicatedStorage"));
+        let ts = p.dom.insert(rs, InstanceBuilder::new("Folder").with_name("TS"));
+        let g = p.dom.insert(ts, InstanceBuilder::new("ModuleScript").with_name("Shelf"));
+        build_shelf(&mut p, g);
+    }
+    let pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Shelf", "--owned"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "shelf"]);
+    // a shared place that takes pushes: the generator arrives with the code
+    let shared = Arc::new(Mutex::new(Place::reporting()));
+    let attrs: Attrs = Arc::default();
+    let ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+    let generator = p_at(&shared, "ReplicatedStorage.TS.Shelf");
+    assert_eq!(ref_prop(&shared.lock().unwrap(), "Workspace.Shelf", "Generator"), generator);
+
+    std::fs::remove_file(repo.join("out/Shelf.luau")).unwrap();
+    let l = Landed { repo, r, shared, attrs, copy, _pa: pa, _ps: ps }.omit();
+    let find = |path: &str| resolve_path(&l.shared.lock().unwrap().dom, path);
+    // a person gets in between: the code landed (the script is gone), the unit stays as they left it
+    let sign = |c: u8| Variant::Color3uint8(Color3uint8::new(c, 0, 0));
+    let theirs = sign(9);
+    l.shared.lock().unwrap().before_apply.push(Box::new(move |p: &mut Place| p.set("Workspace.Shelf.Sign", "Color", theirs)));
+    let (code, row) = l.remove(&[]);
+    assert_eq!((code, row["outcome"].as_str()), (1, Some("unresolved")), "{row}");
+    assert!(find("ReplicatedStorage.TS.Shelf").is_none() && find("Workspace.Shelf.Generated.Board2").is_some());
+    let why = l.kept("edited");
+    assert!(why.contains("Shelf.Sign: Color") && !why.contains("Generator"), "{why}");
+    // (an older plugin lists no reference to a script that is gone: that is its doing, not an edit)
+    l.shared.lock().unwrap().no_remove_units = true;
+    assert!(l.kept("edited").contains("too old to remove units"));
+    l.shared.lock().unwrap().no_remove_units = false;
+    // put back, but its Generator emptied since (that is how Roblox says to keep hand work): it stays
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", sign(200));
+    l.shared.lock().unwrap().set("Workspace.Shelf", "Generator", Variant::Ref(Ref::none()));
+    let why = l.kept("unchanged");
+    assert!(why.starts_with("Workspace.Shelf has generated parts but no Generator"), "{why}");
+    // the next land takes it while its model points at a script that is no more
+    l.shared.lock().unwrap().set("Workspace.Shelf", "Generator", Variant::Ref(generator));
+    l.gone();
+    assert!(find("ReplicatedStorage.TS.A").is_some());
+}
+
+/// What Studio and a unit's own generators did to it is nobody's edit, as for every other land.
+/// What a person did keeps the unit, and the reason names it.
+#[test]
+fn a_removal_looks_past_studio_and_the_generators_but_not_past_a_person() {
+    let home = temp_home("retire-nobodys-edits");
+    let (repo, r, copy, pa) = owned_shelf(&home);
+    let source = |text: &str| std::fs::write(repo.join("out/Wall.luau"), format!("return {{ Attributes = {{ {text} }} }}\n")).unwrap();
+    source("RibPitch = 1");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "wall generator"]);
+    {
+        let mut p = copy.lock().unwrap();
+        let g = add_module(&mut p, "Wall");
+        let shelf = p.at("Workspace.Shelf");
+        let wall = p.dom.insert(shelf, InstanceBuilder::new("ProceduralModel").with_name("Wall").with_property("Generator", g));
+        set_attr(&mut p.dom, wall, "RibPitch", Some(Variant::Float64(1.0)));
+        set_attr(&mut p.dom, wall, "Shade", Some(Variant::Float64(5.0)));
+    }
+    pull_and_commit(&r, &repo, "wall");
+    let shared = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = shared.lock().unwrap();
+        add_generator(&mut p);
+        add_module(&mut p, "Wall");
+    }
+    let attrs: Attrs = Arc::default();
+    let ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+
+    // Studio lists the children in another order and marks the model for a rebuild; a landed
+    // change to the generator swaps the wall's attributes
+    source("PanelWidth = 2.6, Shade = 4");
+    git(&repo, &["commit", "-qam", "panels"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!(code, 0, "{v}");
+    let wall = |name: &'static str, v: Option<f64>| move |p: &mut Place| set_attr_at(p, "Workspace.Shelf.Wall", name, v);
+    {
+        let mut p = shared.lock().unwrap();
+        let (shelf, sign) = (p.at("Workspace.Shelf"), p.at("Workspace.Shelf.Sign"));
+        p.dom.transfer_within(sign, shelf);
+        p.set("Workspace.Shelf", "Dirty", Variant::Bool(true));
+        wall("RibPitch", None)(&mut p);
+        wall("PanelWidth", Some(2.6))(&mut p);
+    }
+    // this land's own code swaps them once more, between the plan and the removal
+    source("Depth = 4");
+    let l = Landed { repo: repo.clone(), r, shared, attrs, copy, _pa: pa, _ps: ps }.omit();
+
+    // a person's own attribute, their own value for one the generator gave, and one main sets that
+    // they set to what the generator would have given
+    for (name, theirs, back) in [("Note", Some(1.0), None), ("PanelWidth", Some(3.0), Some(2.6)), ("Shade", Some(4.0), Some(5.0))] {
+        wall(name, theirs)(&mut l.shared.lock().unwrap());
+        let why = l.kept("edited");
+        assert!(why.starts_with("it differs from what landed: Shelf.Wall: @") && why.contains(&format!("@{name}")), "{why}");
+        assert!(!["RibPitch", "Dirty", "order", "more"].iter().any(|w| why.contains(w)), "{why}");
+        wall(name, back)(&mut l.shared.lock().unwrap());
+    }
+    let (code, row) = l.remove(&["--dry-run"]);
+    assert_eq!((code, row["status"].as_str(), row["outcome"].as_str()), (0, Some("unchanged"), Some("planned")), "{row}");
+    l.shared.lock().unwrap().after_push.push(Box::new(move |p: &mut Place| {
+        wall("PanelWidth", None)(p);
+        wall("Depth", Some(4.0))(p);
+    }));
+    let (code, row) = l.remove(&[]);
+    assert_eq!((code, row["outcome"].as_str()), (0, Some("removed")), "{row}");
+    let p = l.shared.lock().unwrap();
+    assert!(p.unit_root("shelf").is_empty() && p.after_push.is_empty());
+}
+
+fn set_attr_at(p: &mut Place, path: &str, name: &str, v: Option<f64>) {
+    let r = p.at(path);
+    set_attr(&mut p.dom, r, name, v.map(Variant::Float64));
+}
+
+#[test]
+fn something_tied_to_what_a_model_generated_keeps_the_unit() {
+    let l = landed_shelf("retire-generated-tied", SHARED_FEATURES).omit();
+    for (parent, target, words) in [
+        ("Workspace", "Workspace.Shelf.Generated.Board1", "Workspace.Link.Value points into the unit, at Workspace.Shelf.Generated.Board1"),
+        ("Workspace.Shelf.Generated", "ServerStorage", "Workspace.Shelf.Generated.Link.Value points out of the unit, at ServerStorage"),
+    ] {
+        let link = {
+            let mut p = l.shared.lock().unwrap();
+            let (parent, target) = (p.at(parent), p.at(target));
+            p.dom.insert(parent, InstanceBuilder::new("ObjectValue").with_name("Link").with_property("Value", target))
+        };
+        assert_eq!(l.kept("unchanged"), words);
+        l.shared.lock().unwrap().dom.destroy(link);
+    }
+    l.gone();
+}
+
+/// Every later land keeps the module a person pointed a model at, and stamps it: only Git at the
+/// commit that landed still says which one main gave it.
+#[test]
+fn a_generator_a_person_pointed_elsewhere_keeps_the_unit() {
+    let l = landed_shelf("retire-pointed-elsewhere", SHARED_FEATURES);
+    let shared = l.shared.clone();
+    let mains = p_at(&shared, "ReplicatedStorage.Generators.Shelf");
+    let theirs = add_module(&mut shared.lock().unwrap(), "Theirs");
+    let point = |to: Ref| shared.lock().unwrap().set("Workspace.Shelf", "Generator", Variant::Ref(to));
+    point(theirs);
+    sign_change(&l.r, &l.repo, &l.copy, [1, 2, 3]);
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!(record(&l.attrs)["world"]["units"]["shelf"]["refs"][0]["target"], "ReplicatedStorage.Generators.Theirs");
+    let l = l.omit();
+    for (to, now) in [(theirs, "ReplicatedStorage.Generators.Theirs"), (Ref::none(), "(empty)")] {
+        point(to);
+        let why = l.kept("edited");
+        assert!(why.contains(&format!("reference Shelf.Generator: ReplicatedStorage.Generators.Shelf -> {now}")), "{why}");
+    }
+    point(mains);
+    l.gone();
+}
+
+/// With its Generator cleared (in Git too) a model keeps what it holds, which is how Roblox says to
+/// keep hand work in it. Nothing would make that again, and no land compares it.
+#[test]
+fn generated_parts_without_a_generator_keep_the_unit() {
+    let l = landed_shelf("retire-no-generator", SHARED_FEATURES);
+    l.copy.lock().unwrap().set("Workspace.Shelf", "Generator", Variant::Ref(Ref::none()));
+    let (code, v, _) = cli(&l.r, &l.repo, &["world", "pull", "shelf"]);
+    assert_eq!(code, 0, "{v}");
+    git(&l.repo, &["commit", "-qam", "the shelf as it is"]);
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    assert_eq!(code, 0, "{v}");
+    assert!(ref_prop(&l.shared.lock().unwrap(), "Workspace.Shelf", "Generator").is_none(), "{v}");
+    let why = l.omit().kept("unchanged");
+    assert!(why.starts_with("Workspace.Shelf has generated parts but no Generator"), "{why}");
+}
+
+/// The first removal that fails stops the ones after it, and the land says which flags to give
+/// again. Nothing goes either in a land that couldn't write another unit.
+#[test]
+fn a_removal_is_tried_only_while_the_land_goes_well() {
+    let l = omitted_units("retire-two", &["Rack", "Shelf"], "Part");
+    let units = || record(&l.attrs)["world"]["units"].clone();
+    let before = units();
+    let color = |c: u8| Variant::Color3uint8(Color3uint8::new(c, 0, 0));
+    let rows = |v: &Value| v["world"]["retirements"].as_array().unwrap().iter().map(|r| ["unit", "outcome", "reason"].map(|k| r[k].as_str().unwrap_or("").to_string())).collect::<Vec<_>>();
+    l.shared.lock().unwrap().before_apply.push(Box::new(move |p: &mut Place| p.set("Workspace.Rack.Sign", "Color", color(9))));
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &["--remove-unit", "shelf", "--remove-unit", "rack"]);
+    assert_eq!((code, v["state"].as_str()), (1, Some("incomplete")), "{v}");
+    assert_eq!(rows(&v), [["rack", "unresolved", "it was changed right after gate read it"], ["shelf", "unresolved", "not tried: rack before it couldn't be settled"]]);
+    assert!(v["error"].as_str().unwrap().ends_with("not settled yet: rack, shelf (world.retirements says why). Land again with --remove-unit rack --remove-unit shelf"), "{v}");
+    assert_eq!(units(), before);
+
+    // main takes the rack back with a colour of its own: a clash, so only the rest lands, and the
+    // shelf waits
+    let old: Value = serde_json::from_str(&git(&l.repo, &["show", "HEAD~1:world/units.json"])).unwrap();
+    let rack: Vec<&Value> = old.as_array().unwrap().iter().filter(|u| u["id"] == "rack").collect();
+    std::fs::write(l.repo.join("world/units.json"), serde_json::to_string(&rack).unwrap()).unwrap();
+    l.copy.lock().unwrap().set("Workspace.Rack.Sign", "Color", color(90));
+    let (code, v, _) = cli(&l.r, &l.repo, &["world", "pull", "rack"]);
+    assert_eq!(code, 0, "{v}");
+    git(&l.repo, &["add", "-A"]);
+    git(&l.repo, &["commit", "-qm", "rack again"]);
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &["--partial", "--remove-unit", "shelf"]);
+    assert_eq!((code, v["state"].as_str(), unit_state(&v, "rack")["state"].as_str()), (2, Some("incomplete"), Some("refused")), "{v}");
+    assert_eq!(rows(&v), [["shelf", "unresolved", "not tried: another world unit or terrain box of this land didn't land (see world.units and world.terrain)"]]);
+    assert!(v["error"].as_str().unwrap().ends_with("Dropped units not settled yet: shelf (world.retirements says why). Land again with --remove-unit shelf"), "{v}");
+    assert_eq!(units(), before);
+    assert_eq!(l.shared.lock().unwrap().unit_root("shelf").len(), 1);
+
+    // once the clash is settled the same flag takes it
+    l.shared.lock().unwrap().set("Workspace.Rack.Sign", "Color", color(90));
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &["--remove-unit", "shelf"]);
+    assert_eq!((code, &rows(&v)[0][..2]), (0, &["shelf".to_string(), "removed".to_string()][..]), "{v}");
+    assert!(units()["shelf"].is_null() && units()["rack"].is_object());
+}
+
+/// What someone does to the unit while the land runs (here while the code goes in) keeps it, and so
+/// does another instance in its place, even one that is the same in everything.
+#[test]
+fn a_unit_changed_while_the_land_ran_stays() {
+    let l = omitted_shelf("retire-during");
+    let color = |c: u8| Variant::Color3uint8(Color3uint8::new(c, 0, 0));
+    let was = prop_at(&l.shared, "Workspace.Shelf.Sign", "Color");
+    let recolored: Hook = Box::new(move |p| p.set("Workspace.Shelf.Sign", "Color", color(9)));
+    let pasted: Hook = Box::new(|p| {
+        let file: WeakDom = rbx_binary::from_reader(&p.unit_bytes("shelf")[..]).unwrap();
+        let (old, ws) = (p.at("Workspace.Shelf"), p.at("Workspace"));
+        p.dom.destroy(old);
+        copy_in(&file, file.get_by_ref(file.root_ref()).unwrap().children()[0], &mut p.dom, ws);
+    });
+    for (code, change, words) in [
+        ("return 1\n", recolored, "it changed during this land, so it stays: it differs from what landed: Shelf.Sign: Color"),
+        ("return 2\n", pasted, "another instance stands there now than when this land began: land again"),
+    ] {
+        std::fs::write(l.repo.join("out/A.luau"), code).unwrap();
+        git(&l.repo, &["commit", "-qam", "code"]);
+        l.shared.lock().unwrap().after_push.push(change);
+        let (exit, row) = l.remove(&[]);
+        assert_eq!((exit, row["outcome"].as_str()), (1, Some("unresolved")), "{row}");
+        assert!(row["reason"].as_str().unwrap().starts_with(words), "{row}");
+        let mut p = l.shared.lock().unwrap();
+        assert_eq!(p.unit_root("shelf").len(), 1);
+        let sign = p.at("Workspace.Shelf.Sign");
+        let props = &mut p.dom.get_by_ref_mut(sign).unwrap().properties;
+        match &was {
+            Some(v) => props.insert(ustr("Color"), v.clone()),
+            None => props.remove(&ustr("Color")),
+        };
+    }
+    l.gone();
+}
+
+/// A flag for a unit that doesn't wait stops the land and says why; so does a unit this project
+/// didn't land, or landed from a commit main lost. Nothing is written.
+#[test]
+fn removals_are_for_units_this_main_landed_and_dropped() {
+    let l = omitted_shelf("retire-flags");
+    let (text, _) = l.record_text();
+    let refused = |args: &[&str]| {
+        let before = l.record_text();
+        let (code, v, _) = land(&l.r, &l.repo, "PC-A", args);
+        assert_eq!((code, l.record_text() == before), (2, true), "{v}");
+        assert_eq!(l.shared.lock().unwrap().unit_root("shelf").len(), 1);
+        v
+    };
+    for (args, words) in [
+        (["--remove-unit", "lamp", "--remove-unit", "shelf"], "--remove-unit lamp: no landed unit of that name waits here (waiting: shelf)."),
+        (["--preserve-unit", "shelf", "--remove-unit", "shelf"], "--remove-unit shelf: named more than once: choose one flag for it."),
+    ] {
+        let v = refused(&args);
+        let why = v["error"].as_str().unwrap();
+        assert!(why.starts_with(words) && why.ends_with("Nothing was written"), "{v}");
+    }
+    let install = |change: &dyn Fn(&mut Value)| {
+        let mut rec: Value = serde_json::from_str(&text).unwrap();
+        change(&mut rec);
+        *l.attrs.lock().unwrap().iter_mut().find(|(k, _)| k.starts_with("GateLanded_")).unwrap().1 = rec.to_string();
+    };
+    let sha = record(&l.attrs)["world"]["units"]["shelf"]["sha"].as_str().unwrap().to_string();
+    let lost = git(&l.repo, &["commit-tree", &format!("{sha}^{{tree}}"), "-p", &sha, "-m", "lost"]).trim().to_string();
+    let reason = |args: &[&str], status: &str| {
+        let v = refused(args);
+        let row = &v["world"]["retirements"][0];
+        assert_eq!((row["status"].as_str(), row["outcome"].as_str()), (Some(status), Some("unresolved")), "{v}");
+        row["reason"].as_str().unwrap().to_string()
+    };
+    let by_hand = "gate won't delete it: delete it by hand in the shared Studio (with the person's yes) and land again, or keep it with --preserve-unit shelf";
+    // (an adopt on a branch that isn't merged yet looks like this, with or without a flag)
+    install(&|rec| rec["world"]["units"]["shelf"]["sha"] = json!(lost));
+    for args in [&["--remove-unit", "shelf"][..], &[]] {
+        assert_eq!(reason(args, "unchanged"), format!("it was landed or adopted from {}, which main doesn't contain. If that is on a branch that isn't merged yet, merge it and land again. Otherwise {by_hand}", &lost[..7]));
+    }
+    install(&|rec| rec["project"] = json!("other.project.json"));
+    assert_eq!(reason(&["--remove-unit", "shelf"], "unchanged"), format!("the last land here came from another project file (other.project.json), so {by_hand}"));
+    assert_eq!(reason(&[], "unchanged"), "choose --preserve-unit shelf or --remove-unit shelf");
+    // a record gate can't use: which attribute it is, and what to do about it
+    install(&|rec| rec["world"]["units"]["shelf"]["fp"] = json!(""));
+    let why = reason(&[], "unverifiable");
+    assert!(why.contains("ServerStorage's attribute GateLanded_") && why.contains("under world.units.shelf") && why.contains("A newer gate may have written it"), "{why}");
+    install(&|rec| rec["world"]["units"]["odd"] = json!(5));
+    let v = refused(&[]);
+    let why = v["error"].as_str().unwrap();
+    assert!(why.starts_with("the place's landed record (ServerStorage's attribute GateLanded_") && why.contains("nothing was written. A newer gate may have written it"), "{v}");
+    // another project of the repo landed it and still has it
+    let old = git(&l.repo, &["show", "HEAD~1:world/units.json"]);
+    std::fs::create_dir_all(l.repo.join("attic/world/units")).unwrap();
+    std::fs::write(l.repo.join("attic/world/units.json"), &old).unwrap();
+    std::fs::rename(l.repo.join("world/units/shelf.rbxm"), l.repo.join("attic/world/units/shelf.rbxm")).unwrap();
+    git(&l.repo, &["add", "-A"]);
+    git(&l.repo, &["commit", "-qm", "attic"]);
+    let attic = git(&l.repo, &["rev-parse", "HEAD"]).trim().to_string();
+    install(&|rec| rec["world"]["units"]["shelf"]["sha"] = json!(attic));
+    for args in [&["--remove-unit", "shelf"][..], &[]] {
+        let why = reason(args, "unchanged");
+        assert!(why.starts_with("it belongs to another project of this repo: attic/world/units.json in main still has it."), "{why}");
+    }
+    git(&l.repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    install(&|_| ());
+    // main declares it again
+    std::fs::write(l.repo.join("world/units.json"), old).unwrap();
+    git(&l.repo, &["commit", "-qam", "shelf again"]);
+    let v = refused(&["--remove-unit", "shelf"]);
+    assert!(v["error"].as_str().unwrap().starts_with("--remove-unit shelf: main's world/units.json still has it: take it out there first"), "{v}");
+}
+
+/// It could forget which instance it read, so gate refuses before anything is written: a plain unit
+/// as well as one a model built something in.
+#[test]
+fn an_older_plugin_removes_nothing_and_the_reason_says_what_to_do() {
+    let built = landed_shelf("retire-old-built", SHARED_FEATURES).omit();
+    let plain = omitted_shelf("retire-old-plain");
+    for l in [&built, &plain] {
+        l.shared.lock().unwrap().no_remove_units = true;
+        let why = l.kept("unchanged");
+        assert!(why.contains("too old to remove units") && why.contains("`gate plugin install`") && why.contains("restart its Studio"), "{why}");
+    }
+    // with the new one loaded, the same command goes through
+    built.shared.lock().unwrap().no_remove_units = false;
+    built.gone();
+    // letting go of a unit needs no newer one, but for one that was moved
+    let rename = |from: &str, to: &str| {
+        let r = p_at(&plain.shared, from);
+        plain.shared.lock().unwrap().dom.get_by_ref_mut(r).unwrap().name = to.into();
+    };
+    rename("Workspace.Shelf", "Moved");
+    let (code, row) = plain.remove(&[]);
+    assert!(code == 2 && row["reason"].as_str().unwrap().contains("too old to remove units"), "{row}");
+    let (code, v, _) = land(&plain.r, &plain.repo, "PC-A", &["--preserve-unit", "shelf"]);
+    let why = v["world"]["retirements"][0]["reason"].as_str().unwrap();
+    assert!(code == 2 && why.starts_with("it isn't the one thing at Workspace.Shelf any more") && why.contains("`gate plugin install`"), "{v}");
+    rename("Workspace.Moved", "Shelf");
+    let (code, v, _) = land(&plain.r, &plain.repo, "PC-A", &["--preserve-unit", "shelf"]);
+    assert_eq!((code, v["world"]["retirements"][0]["outcome"].as_str()), (0, Some("preserved")), "{v}");
+    assert!(record(&plain.attrs)["world"]["units"]["shelf"].is_null());
+    assert_eq!(plain.shared.lock().unwrap().unit_root("shelf").len(), 1);
 }
 
 #[test]
@@ -9217,8 +10041,8 @@ fn retirement_racing_edit_withholds_delivery_and_keeps_stamp() {
         p.set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(8, 9, 10)));
     }));
     let (code, v, _) = land(&l.r, &l.repo, "PC-A", &["--remove-unit", "shelf"]);
-    assert_ne!(code, 0, "{v}");
-    assert_eq!(v["state"], "incomplete", "{v}");
+    assert_eq!((code, v["state"].as_str()), (1, Some("incomplete")), "{v}");
+    assert!(v["error"].as_str().unwrap().ends_with("Land again with --remove-unit shelf"), "{v}");
     let row = &v["world"]["retirements"][0];
     println!("{} {row}", v["state"]);
     assert_eq!(row["outcome"], "unresolved");
@@ -9259,12 +10083,14 @@ fn retirement_protects_merged_edits_without_a_valid_mirror() {
         assert_eq!(row["outcome"], "unresolved");
         assert_eq!(l.record_text(), before);
         assert_eq!(l.shared.lock().unwrap().unit_bytes("shelf"), edited);
+        row["reason"].as_str().unwrap().to_string()
     };
     check(&["--dry-run", "--remove-unit", "shelf"], "edited");
     check(&["--remove-unit", "shelf"], "edited");
     rec["world"]["units"]["shelf"]["blob"] = json!("0".repeat(40));
     install(&rec);
-    check(&["--remove-unit", "shelf"], "unverifiable");
+    let why = check(&["--remove-unit", "shelf"], "unverifiable");
+    assert!(why.starts_with("gate can't read from this clone how it landed (commit ") && why.contains("`git fetch`") && why.contains(&format!("`git cat-file -e {}`", "0".repeat(40))), "{why}");
     let (code, v, _) = land(&l.r, &l.repo, "PC-A", &["--preserve-unit", "shelf"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["world"]["retirements"][0]["outcome"], "preserved");

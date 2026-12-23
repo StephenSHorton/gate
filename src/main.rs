@@ -2933,18 +2933,40 @@ fn land(a: &LandArgs) {
     let terrain_pending = terrain_land::pending(tip.as_ref(), &terrain_stamps, &replace);
     let inventory = read_rec.as_ref().and_then(|r| r.pointer("/world/units"));
     if inventory.is_some_and(|v| v.as_object().is_none_or(|o| o.len() != stamps.len())) {
-        land_end(jm, out, 2, Some("unverifiable landed unit inventory; refusing to discard unreadable stamps"), started);
+        let why = format!("the place's landed record (ServerStorage's attribute {landed_name}) has entries under world.units this gate can't read; nothing was written. {}", gate::world::retire::RECORD_FIX);
+        land_end(jm, out, 2, Some(&why), started);
     }
-    let retirement_place = gate::world::retire::Place { port: a.port, place, repo: &repo };
+    let retirement_place = gate::world::retire::Place {
+        port: a.port,
+        place,
+        repo: &repo,
+        project: &rel_s,
+        record: &landed_name,
+        // the last land's code, and this one's once it is pushed
+        code: previous.iter().map(|p| p.sha.as_str()).chain([main.as_str()]).collect(),
+    };
     let mut retirements = if a.code_only { vec![] } else {
         retirement_place.plan(&stamps, &units, &a.preserve_unit, &a.remove_unit)
             .unwrap_or_else(|e| land_end(jm, out.clone(), 2, Some(&e), started))
     };
-    for row in &mut retirements {
-        if row.decision == Some("remove") && (record_project.as_deref() != Some(&rel_s) || !repo.descends(&stamps[&row.unit].sha, &main).unwrap_or(false)) {
-            row.outcome = "unresolved";
-            row.reason = Some("cannot verify the same project and landed history".into());
-        }
+    // gate deletes only what this project landed, from a commit main still has. One main lacks may
+    // be an adopt on a branch that isn't merged yet, and another project may still have the unit:
+    // then main never dropped it, whatever the flags say
+    for row in retirements.iter_mut().filter(|r| r.decision != Some("preserve") && r.status != "missing") {
+        let from = &stamps[&row.unit].sha;
+        let by_hand = format!("gate won't delete it: delete it by hand in the shared Studio (with the person's yes) and land again, or keep it with --preserve-unit {}", row.unit);
+        let why = if gate::land::is_sha(from) && !repo.descends(from, &main).unwrap_or(false) {
+            let own = row.reason.take().filter(|w| !w.starts_with("choose "));
+            format!("it was landed or adopted from {}, which {} doesn't contain. If that is on a branch that isn't merged yet, merge it and land again. Otherwise {}", short(from), a.branch, own.unwrap_or(by_hand))
+        } else if let Some(list) = gate::world::land::declared_elsewhere(&repo, &main, &rel_s, &row.unit, &stamps[&row.unit]) {
+            format!("it belongs to another project of this repo: {list} in {} still has it. If it should go, take it out there first. --preserve-unit {} leaves it in the place, but then that project's lands don't know it any more either", a.branch, row.unit)
+        } else if row.outcome == "planned" && record_project.as_deref() != Some(&rel_s) {
+            format!("the last land here came from another project file ({}), so {by_hand}", record_project.as_deref().unwrap_or("not recorded"))
+        } else {
+            continue;
+        };
+        row.outcome = "unresolved";
+        row.reason = Some(why);
     }
     let nothing_waits = retirements.is_empty() && pending.is_empty() && terrain_pending.is_empty();
     if !pending.is_empty() && a.min_gate.is_none() {
@@ -2979,7 +3001,7 @@ fn land(a: &LandArgs) {
     }
     if retirements.iter().any(|r| r.outcome == "unresolved") {
         out["state"] = json!("refused");
-        land_end(jm, out, 2, Some("unresolved world retirements; nothing written. Review world.retirements before landing"), started);
+        land_end(jm, out, 2, Some("unresolved world retirements; nothing written. world.retirements says why for each. With the person's yes for each unit, --remove-unit <id> deletes it from the place and --preserve-unit <id> keeps it there. Delete one by hand only where its reason leaves no other way (and look at what was changed in it first: Git only has the version that landed), then land again. Meanwhile gate land --code-only lands just the code"), started);
     }
     let code_landed = previous.as_ref().is_some_and(|p| already_landed(p, &main, &verdict, record_project.as_deref(), &rel_s, a));
     // main's code is in the place already, but units or terrain wait: land just those.
@@ -3448,23 +3470,36 @@ fn land(a: &LandArgs) {
         land_end(jm, merged, code, why.as_deref(), started);
     }
 
-    if !retirements.is_empty() && world_code == 0 && world_err.is_none() {
-        let lease = json!({"name":lease_name,"landId":land_id,"record":raw_record});
-        for row in &mut retirements {
-            match renew().and_then(|_| retirement_place.finish(row, &stamps[&row.unit], &lease)) {
-                Ok(()) => { new_stamps.remove(&row.unit); }
-                Err(e) => {
-                    row.outcome = "unresolved";
-                    row.reason = Some(e);
-                    break;
-                }
+    // The dropped units, last: nothing is deleted in a land that couldn't write the rest, or after
+    // one that couldn't be settled.
+    let mut stop = (world_code != 0 || world_err.is_some()).then(|| "another world unit or terrain box of this land didn't land (see world.units and world.terrain)".to_string());
+    let lease = json!({"name":lease_name,"landId":land_id,"record":raw_record});
+    for row in &mut retirements {
+        let settled = match &stop {
+            Some(why) => Err(format!("not tried: {why}")),
+            None => renew().and_then(|_| retirement_place.finish(row, &stamps[&row.unit], &lease)),
+        };
+        match settled {
+            Ok(()) => {
+                new_stamps.remove(&row.unit);
+            }
+            Err(e) => {
+                row.outcome = "unresolved";
+                row.reason = Some(e);
+                stop.get_or_insert_with(|| format!("{} before it couldn't be settled", row.unit));
             }
         }
-        merged["world"]["retirements"] = json!(retirements);
     }
-    if retirements.iter().any(|r| matches!(r.outcome, "planned" | "unresolved")) {
+    merged["world"]["retirements"] = json!(retirements);
+    let waiting: Vec<_> = retirements.iter().filter(|r| r.outcome == "unresolved").collect();
+    // (only their flags again: one for a unit that is settled refuses the land)
+    let not_settled = (!waiting.is_empty()).then(|| {
+        let flags: String = waiting.iter().filter_map(|r| Some(format!(" --{}-unit {}", r.decision?, r.unit))).collect();
+        let names = waiting.iter().map(|r| r.unit.as_str()).collect::<Vec<_>>().join(", ");
+        format!("not settled yet: {names} (world.retirements says why). Land again{}{flags}", if flags.is_empty() { "" } else { " with" })
+    });
+    if not_settled.is_some() && merged["state"] != "failed" {
         merged["state"] = json!("incomplete");
-        world_err.get_or_insert("unverified retirements remain stamped; review world.retirements".into());
     }
 
     // 8. Record the land in the place (only while the lease is ours and the record is what we
@@ -3556,7 +3591,8 @@ fn land(a: &LandArgs) {
     }
     // 9. land_end repairs the ProceduralModels Team Create doubled (`regen_after_land`).
     if let Some(e) = world_err {
-        let why = format!("landed and recorded the code, but not every world unit or terrain box: {e}. Land again: it reads and merges them again");
+        let also = not_settled.map(|s| format!(". Dropped units {s}")).unwrap_or_default();
+        let why = format!("landed and recorded the code, but not every world unit or terrain box: {e}. Land again: it reads and merges them again{also}");
         land_end(jm, merged, 1, Some(&why), started);
     }
     if world_code != 0 {
@@ -3565,14 +3601,18 @@ fn land(a: &LandArgs) {
         let boxes = t["boxes"].as_array().into_iter().flatten().filter(|b| terrain_land::unclean(b["state"].as_str())).count();
         let left = WorldCount { units: n, boxes, slots: terrain_land::unclean(t["slots"]["state"].as_str()) };
         let why = format!(
-            "landed {} {}, but {} didn't land cleanly (listed above, {}, each with what to do); the next land {} the ones not stamped again",
+            "landed {} {}, but {} didn't land cleanly (listed above, {}, each with what to do); the next land {} the ones not stamped again{}",
             a.branch,
             short(&main),
             left.counted(),
             left.listed(),
             if n > 0 { "merges" } else { "tries" },
+            not_settled.map(|s| format!(". Dropped units {s}")).unwrap_or_default(),
         );
         land_end(jm, merged, 2, Some(&why), started);
+    }
+    if let Some(s) = not_settled {
+        land_end(jm, merged, 1, Some(&format!("landed {} {}, but {s}", a.branch, short(&main))), started);
     }
     land_end(jm, merged, 0, None, started);
 }
