@@ -123,6 +123,14 @@ fn plugin_leaves_a_unit_whole_while_a_script_it_would_close_is_open() {
     run(&body, "open-scripts");
 }
 
+/// A land that points a reference elsewhere, or clears it, checks it still names what the plan read.
+/// The same land may have renamed, moved, replaced or deleted that by then: nobody's edit.
+#[test]
+fn plugin_points_references_whose_old_target_the_same_land_changed() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/moved_targets.luau")).unwrap();
+    run(&body, "moved-targets");
+}
+
 #[test]
 fn plugin_moves_a_procedural_model_with_what_it_generated() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/pivot.luau")).unwrap();
@@ -171,6 +179,11 @@ fn plugin_set_enabled_on_joint_checks_original_value() {
 #[test]
 fn plugin_inserted_joint_is_off_until_the_end() {
     joints("inserted");
+}
+
+#[test]
+fn plugin_joint_main_points_elsewhere_takes_it_as_its_part_is_replaced() {
+    joints("repointed");
 }
 
 #[test]

@@ -3110,6 +3110,25 @@ function RefWalk.propsOf(d: Instance): { string }
 	return list
 end
 
+-- What the references a job checks (`check`, see pointRefs) named when the plan read them, looked
+-- up by its path (`expect`) before the job's first write: reference -> instance.
+function RefWalk.before(units: { any }): { [any]: Instance }
+	local was: { [any]: Instance } = {}
+	local known: { [string]: any } = {}
+	for _, u in units do
+		for _, x in if type(u.refs) == "table" then u.refs else {} do
+			local path = x.expect
+			if x.check and type(path) == "string" then
+				if known[path] == nil then
+					known[path] = resolveUnitPath(path) or false
+				end
+				was[x] = known[path] or nil
+			end
+		end
+	end
+	return was
+end
+
 -- Errors once Gate was turned off, or lost the session a job came from, while the job yielded.
 function RefWalk.connected(forSession: string)
 	if session ~= forSession then
@@ -3708,7 +3727,13 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		elseif prop == "PrimaryPart" and moved[inst] then
 			return moved[inst]
 		end
-		return (inst :: any)[prop]
+		local v = (inst :: any)[prop]
+		if typeof(v) == "Instance" and not v:IsDescendantOf(game) then
+			-- it names one that went: what a replace put in its place (the unit's own joints name the
+			-- old one until the end), else none, as the file has it
+			return live[gidOf(v) or ""]
+		end
+		return v
 	end
 	local function setOne(op: any): string?
 		local inst = live[op.gid]
@@ -3871,10 +3896,16 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 				end)
 				over = model.Parent
 			end
+			-- (one that can't be a PrimaryPart: cleared here, main has another there, or none)
+			Models.clearPrimary(inst, moved)
 			for model, part in moved do
 				if part == inst then
 					moved[model] = new
 				end
+			end
+			if walk then
+				walk.now = walk.now or {} -- (see pointRefs)
+				walk.now[inst] = new
 			end
 			inst:Destroy()
 			live[op.gid] = new
@@ -4283,14 +4314,19 @@ end
 -- the ones left pointing at an instance a replace destroyed: a unit that refers into a replaced
 -- one). A land's merge also sends ones to clear (no `target`) and compare-and-swaps (`check`:
 -- the reference must still point at `expect`, the path the plan read, or be empty without one;
--- else it is left as a person set it and reported in `contended`). Returns warnings for the
--- ones it can't (their target isn't in the place) and the contended ones.
-local function pointRefs(root: Instance, refs: any, onlyBroken: boolean?): ({ string }, { any })
+-- else it is left as a person set it and reported in `contended`). By now the land itself may have
+-- renamed, moved, replaced or deleted what stood at that path (`job`: the job's own, with `was` from
+-- RefWalk.before): a reference that still names it is nobody's edit, and neither is one that is as
+-- main has it. Returns warnings for the ones it can't (their target isn't in the place) and the
+-- contended ones.
+local function pointRefs(root: Instance, refs: any, onlyBroken: boolean?, job: any?): ({ string }, { any })
 	local warnings, contended = {}, {}
 	if type(refs) ~= "table" then
 		return warnings, contended
 	end
 	local live = byGid(root)
+	local before = if job and job.was then job.was else {}
+	local replaced = if job and job.walk and job.walk.now then job.walk.now else {}
 	for _, x in refs do
 		local holder, hwhy = refHolder(root, live, x)
 		if not holder then
@@ -4306,15 +4342,25 @@ local function pointRefs(root: Instance, refs: any, onlyBroken: boolean?): ({ st
 			end
 		end
 		if x.check then
-			-- as outsideRefs words it: a path outside the unit, else empty
 			local okRead, cur = pcall(function()
 				return (holder :: any)[x.property]
 			end)
-			local now = nil
-			if okRead and typeof(cur) == "Instance" and cur ~= root and not cur:IsDescendantOf(root) and cur:IsDescendantOf(game) then
-				now = pathOf(cur)
+			-- `now`: as outsideRefs words it, a path outside the unit, else empty
+			local now, ours = nil, false
+			if okRead and cur == nil then
+				ours = x.target == nil
+			elseif okRead and typeof(cur) == "Instance" and cur ~= root and not cur:IsDescendantOf(root) then
+				if cur:IsDescendantOf(game) then
+					now = pathOf(cur)
+					local was = before[x]
+					ours = now == x.target or (was ~= nil and (cur == was or cur == replaced[was]))
+				else
+					-- what it named is gone: Studio leaves such a reference as it was, so an empty one is
+					-- one a person cleared
+					ours = true
+				end
 			end
-			if not okRead or now ~= x.expect then
+			if not okRead or (now ~= x.expect and not ours) then
 				table.insert(contended, {
 					instance = x.instance,
 					property = x.property,
@@ -5348,7 +5394,7 @@ local function pointUnit(u: any, shared: boolean, st: any, r: { [string]: any })
 	local root = st.root :: Instance
 	-- joints first: an inserted instance comes without its joints across the unit's edge
 	local warnings = if st.refsOnly then {} else restoreJoints(root, u.joints)
-	local pointWarnings, contended = pointRefs(root, u.refs, st.refsOnly)
+	local pointWarnings, contended = pointRefs(root, u.refs, st.refsOnly, st.refs)
 	for _, w in pointWarnings do
 		table.insert(warnings, w)
 	end
@@ -6538,6 +6584,7 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	local function body()
 		local states = {}
 		local held = if kind == "apply" then Models.held(units) else {}
+		refs.was = if kind == "apply" then RefWalk.before(units) else nil
 		-- every unit written first ...
 		for k, u in units do
 			-- `live`: a live read's options (src/world/live.rs); `lease`: the land lease a shared

@@ -139,6 +139,28 @@ do
 		check(b.CFrame == text(5), "inserted weld: B not dragged (" .. tostring(b.CFrame) .. ")")
 		check(nw ~= nil and nw.Part0 == a and nw.Part1 == b, "inserted weld: pointed at the place's parts")
 		check(nw ~= nil and nw.Enabled == true, "inserted weld: on at the end")
+	elseif CASE == "repointed" then
+		-- main replaces A and has the weld join C in its place: until the end the weld still names the
+		-- A that went, which is what the plan read
+		local w = make("WeldConstraint", "W", rig, { Part0 = a, Part1 = b }, { GateId = "w" })
+		local ours = rig:Clone()
+		ours:FindFirstChild("A").Size = "8, 1, 2"
+		local function to(gid, from)
+			return { op = "set", gid = "w", prop = "Part0", value = { t = "ref", v = gid }, expect = { t = "ref", v = from } }
+		end
+		local replace = { op = "replace", gid = "a" }
+		local r = applyWorldOps(rig, { replace, to("c", "a") }, ours, true, walkOf())
+		check(r[1].ok and r[2].ok, "re-pointed weld: the replace and the weld's part ok " .. reason(r, 2))
+		check(w.Part0 == c and w.Part1 == b and w.Enabled == true, "re-pointed weld: joins C and B, and is on (" .. tostring(w.Part0) .. ")")
+		-- a person had it join another part meanwhile
+		local d = make("Part", "D", rig, { CFrame = text(0) }, { GateId = "d" })
+		w.Part0 = d
+		r = applyWorldOps(rig, { replace, to("c", "a") }, ours, true, walkOf())
+		check(r[1].ok and not r[2].ok and reason(r, 2) == "Part0 changed in the place meanwhile" and w.Part0 == d, "re-pointed weld: a person's stays (" .. reason(r, 2) .. ")")
+		-- a person deleted the part it joined: that reads as none, and main's part goes in
+		d:Destroy()
+		r = applyWorldOps(rig, { to("c", nil) }, nil, true, nil)
+		check(r[1].ok and w.Part0 == c, "re-pointed weld: a part that is gone is none (" .. reason(r, 1) .. ")")
 	elseif CASE == "untouched" then
 		-- nothing these ops can drag: no joint is turned off and on
 		local w = make("WeldConstraint", "W", rig, { Part0 = a, Part1 = b }, { GateId = "w" })

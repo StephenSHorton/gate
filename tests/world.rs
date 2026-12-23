@@ -195,6 +195,8 @@ struct Place {
     stamps: BTreeMap<String, String>,
     /// GateIds of instances destroyed by replaces, for re-pointing references to them.
     gone: HashMap<Ref, String>,
+    /// As the plugin's `walk.now`: what a land's replace put in an instance's place.
+    now: HashMap<Ref, Ref>,
     /// Run once at the next apply job, before its checks: a person editing between gate's read
     /// and its write.
     before_apply: Vec<Hook>,
@@ -399,7 +401,9 @@ fn outside_refs(dom: &WeakDom, root: Ref) -> Vec<Value> {
 /// The plugin after an insert or replace: points the unit's outside references again; the ones
 /// it can't are warnings. A merge's `check` ones are compare-and-swaps against `expect` (none:
 /// empty); one a person re-pointed is left and returned as contended. No `target` clears it.
-fn point_refs(dom: &mut WeakDom, root: Ref, refs: &Value, only_broken: bool) -> (Vec<String>, Vec<Value>) {
+/// `before`: what stood at the `expect` paths before the job's first write, `replaced`: what its
+/// replaces put in an instance's place.
+fn point_refs(dom: &mut WeakDom, root: Ref, refs: &Value, only_broken: bool, before: &HashMap<String, Ref>, replaced: &HashMap<Ref, Ref>) -> (Vec<String>, Vec<Value>) {
     let ids = by_gid(dom, root);
     let inside: HashSet<Ref> = subtree(dom, root).into_iter().collect();
     let mut warnings = vec![];
@@ -425,11 +429,20 @@ fn point_refs(dom: &mut WeakDom, root: Ref, refs: &Value, only_broken: bool) -> 
             }
         }
         if x["check"] == true {
-            let now = match dom.get_by_ref(h).unwrap().properties.get(&ustr(prop)) {
-                Some(Variant::Ref(t)) if t.is_some() && !inside.contains(t) && dom.get_by_ref(*t).is_some() => Some(path_of(dom, *t)),
-                _ => None,
+            // as the plugin: one that still names what the job renamed, moved, replaced or deleted,
+            // or that is as main has it, is nobody's edit
+            let (now, ours) = match dom.get_by_ref(h).unwrap().properties.get(&ustr(prop)) {
+                Some(Variant::Ref(t)) if t.is_some() && dom.get_by_ref(*t).is_none() => (None, true),
+                Some(Variant::Ref(t)) if t.is_some() && !inside.contains(t) => {
+                    let was = x["expect"].as_str().and_then(|e| before.get(e));
+                    let now = path_of(dom, *t);
+                    let ours = Some(now.as_str()) == target || was.is_some_and(|w| w == t || replaced.get(w) == Some(t));
+                    (Some(now), ours)
+                }
+                Some(Variant::Ref(t)) if t.is_some() => (None, false),
+                _ => (None, target.is_none()),
             };
-            if now.as_deref() != x["expect"].as_str() {
+            if now.as_deref() != x["expect"].as_str() && !ours {
                 contended.push(json!({"instance": inst, "property": prop, "path": path_of(dom, h), "ours": target.unwrap_or("(empty)"), "now": now.unwrap_or("(empty)".into())}));
                 continue;
             }
@@ -823,6 +836,7 @@ impl Place {
             dom,
             stamps: BTreeMap::new(),
             gone: HashMap::new(),
+            now: HashMap::new(),
             before_apply: vec![],
             lose_apply: false,
             after_write: vec![],
@@ -1155,7 +1169,7 @@ impl Place {
     }
 
     /// References that point outside the dom (into a file's tree, or at a replaced instance)
-    /// go to the instance with the same GateId.
+    /// go to the instance with the same GateId; without one they stay as they are, as in Studio.
     fn repoint(&mut self, root: Ref, file: Option<&WeakDom>) {
         let live = by_gid(&self.dom, root);
         for r in subtree(&self.dom, root) {
@@ -1172,7 +1186,7 @@ impl Place {
                 .collect();
             for (k, t) in props {
                 let g = self.gone.get(&t).cloned().or_else(|| file.and_then(|f| f.get_by_ref(t).and_then(|_| gid_of(f, t))));
-                let to = g.and_then(|g| live.get(&g).copied()).unwrap_or(Ref::none());
+                let Some(to) = g.and_then(|g| live.get(&g).copied()) else { continue };
                 self.dom.get_by_ref_mut(r).unwrap().properties.insert(k, Variant::Ref(to));
             }
         }
@@ -1247,6 +1261,7 @@ impl Place {
                                     self.dom.get_by_ref_mut(d).unwrap().properties.insert(k, Variant::Ref(new));
                                 }
                             }
+                            self.now.insert(inst, new);
                         }
                         self.gone.insert(inst, gid.to_string());
                         self.dom.destroy(inst);
@@ -1434,6 +1449,9 @@ struct JobCx<'a> {
     /// the lease is the place's.
     attrs: Option<&'a Attrs>,
     lease: &'a Value,
+    /// As the plugin's `RefWalk.before`: what stood at each `expect` path of a checked reference
+    /// before the job's first write.
+    before: HashMap<String, Ref>,
 }
 
 /// As the plugin's `RefWalk.lostMark`: whether what stands at the path of a unit nothing is marked
@@ -1826,7 +1844,8 @@ fn point(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     let root = st.root.unwrap();
     let mut p = cx.place.lock().unwrap();
     let mut w = if st.refs_only { vec![] } else { restore_joints(&mut p.dom, root, &u["joints"]) };
-    let (pw, contended) = point_refs(&mut p.dom, root, &u["refs"], st.refs_only);
+    let Place { dom, now, .. } = &mut *p;
+    let (pw, contended) = point_refs(dom, root, &u["refs"], st.refs_only, &cx.before, now);
     w.extend(pw);
     r["refWarnings"] = json!(w);
     if !contended.is_empty() {
@@ -1983,7 +2002,12 @@ fn world_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place
     }
     let mut states: Vec<UnitState> = units.iter().map(|_| UnitState::default()).collect();
     let live = w.get("live").filter(|l| shared && l.is_object());
-    let cx = JobCx { base, session, job, kind, place, shared, live, attrs, lease: &w["lease"] };
+    let before = {
+        let p = place.lock().unwrap();
+        let checked = units.iter().flat_map(|u| u["refs"].as_array().into_iter().flatten()).filter(|x| x["check"] == true);
+        checked.filter_map(|x| x["expect"].as_str()).filter_map(|e| Some((e.to_string(), resolve_path(&p.dom, e)?))).collect()
+    };
+    let cx = JobCx { base, session, job, kind, place, shared, live, attrs, lease: &w["lease"], before };
     let mut results: Vec<Value> = units.iter().zip(states.iter_mut()).map(|(u, st)| world_unit(&cx, u, st)).collect();
     // (the plugin waits the settle here, and again after held removals: the fake's Studio does
     // what it does at once, in `apply_ops`)
@@ -4961,6 +4985,65 @@ fn references_out_of_a_unit_land_as_compare_and_swaps_and_clear() {
     assert!(v["warnings"].to_string().contains("GateMinGate is 0.5.0") && v["warnings"].to_string().contains("--min-gate 0.6.0"), "{v}");
     assert!(generator().is_none(), "the cleared reference stayed");
     assert_eq!(record(&attrs)["world"]["units"]["shelf"]["refs"], json!([]), "{v}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v).len()), (0, 0), "{v}");
+}
+
+/// Main points references elsewhere, and what they pointed at changes in the same land: with the
+/// code, or with another unit. Nobody's edit, so nothing clashes and nothing is left for later.
+#[test]
+fn a_reference_whose_old_target_goes_in_the_same_land_is_no_clash() {
+    let home = temp_home("land-refs-old-target");
+    let (repo, r, copy, shared, _attrs, _pa, _ps) = landed_wall(&home);
+    let at = |path: &str| p_at(&shared, path);
+    let named = |path: &str, prop: &str| ref_prop(&shared.lock().unwrap(), path, prop);
+    let merged = |v: &Value, id: &str| unit_state(v, id)["state"] == "merged" && unit_state(v, id)["contended"].is_null();
+    let pulled = |units: &[&str], what: &str| {
+        let (code, v, _) = cli(&r, &repo, &[&["world", "pull"], units].concat());
+        assert_eq!(code, 0, "{v}");
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", what]);
+    };
+    // the wall goes on another generator, and the old one's module leaves with the code push
+    let new = p_at(&copy, "ReplicatedStorage.Generators.New");
+    copy.lock().unwrap().set("Workspace.Shelf.Wall", "Generator", Variant::Ref(new));
+    pulled(&["shelf"], "wall on the new generator");
+    shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| {
+        let old = p.at("ReplicatedStorage.Generators.Old");
+        p.dom.destroy(old);
+    }));
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, merged(&v, "shelf")), (0, true), "{v}");
+    assert_eq!(named("Workspace.Shelf.Wall", "Generator"), at("ReplicatedStorage.Generators.New"));
+
+    // the board's link names the shelf's sign; main has it name a new part there instead, and the
+    // sign goes to another path, or is replaced (`board` is written before `shelf`)
+    add_board(&r, &repo, &copy);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "board")["state"].as_str()), (0, Some("inserted")), "{v}");
+    let mut from = "Workspace.Shelf.Sign".to_string();
+    for (n, what) in ["renamed", "moved", "replaced"].into_iter().enumerate() {
+        assert_eq!(named("Workspace.Board.Link", "Value"), at(&from), "{what}");
+        let to = {
+            let mut p = copy.lock().unwrap();
+            let old = p.at(&from);
+            let (wall, shelf) = (p.at("Workspace.Shelf.Wall"), p.at("Workspace.Shelf"));
+            match what {
+                "renamed" => p.dom.get_by_ref_mut(old).unwrap().name = "OldSign".into(),
+                "moved" => p.dom.transfer_within(old, wall),
+                // (only a replace delivers another class)
+                _ => p.dom.get_by_ref_mut(old).unwrap().class = ustr("WedgePart"),
+            }
+            let to = p.dom.insert(shelf, part(&format!("Next{n}"), [n as f32, 9.0, 0.0], [10, 20, 30]));
+            p.set("Workspace.Board.Link", "Value", Variant::Ref(to));
+            path_of(&p.dom, to)
+        };
+        pulled(&["shelf", "board"], what);
+        let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+        assert_eq!((code, merged(&v, "board"), merged(&v, "shelf")), (0, true, true), "{what}: {v}");
+        assert_eq!(named("Workspace.Board.Link", "Value"), at(&to), "{what}");
+        from = to;
+    }
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
     assert_eq!((code, world_units(&v).len()), (0, 0), "{v}");
 }
