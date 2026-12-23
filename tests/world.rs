@@ -212,6 +212,8 @@ struct Place {
     no_pivot: bool,
     /// A plugin from before `order` ops (it knows `pivot`).
     no_order: bool,
+    /// A plugin from before `openScripts`: a unit's ops close the editors of the scripts they hit.
+    no_open_scripts: bool,
     /// A plugin from before merged terrain voxels (W8): its shared read lists no `terrainMerge`.
     no_terrain_merge: bool,
     /// A plugin from before `removeUnits`: it says each time that it read another instance (as when
@@ -828,6 +830,7 @@ impl Place {
             fail_finish: false,
             no_pivot: false,
             no_order: false,
+            no_open_scripts: false,
             no_terrain_merge: false,
             no_remove_units: false,
             candidate: None,
@@ -855,6 +858,17 @@ impl Place {
         let script = |r: Ref| matches!(self.dom.get_by_ref(r).unwrap().class.as_str(), "Script" | "LocalScript" | "ModuleScript");
         let found = subtree(&self.dom, root).into_iter().find(|r| script(*r) && self.open.contains(&path_of(&self.dom, *r)))?;
         Some(format!("{} is open in an editor in Studio; close it there, then push again", path_of(&self.dom, found)))
+    }
+
+    /// The plugin's `Models.openFor` (but for scripts a move takes out of what goes).
+    fn open_for(&self, root: Ref, ops: &Value) -> Option<String> {
+        let live = by_gid(&self.dom, root);
+        ops.as_array()?.iter().find_map(|o| {
+            let at = *live.get(o["gid"].as_str()?)?;
+            let closes = o["op"] == "delete" || (o["op"] == "replace" && self.open.contains(&path_of(&self.dom, at)));
+            let why = if closes { self.open_inside(at) } else { None };
+            why.map(|w| w.replace(", then push again", ""))
+        })
     }
 
     /// The default Studio puts back for attribute `name` of `inst`, removed now (see `declares`).
@@ -1691,6 +1705,10 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
                 return json!({"unit": id, "error": "changed since gate read it"});
             }
         }
+        // nor any of it while an op would close someone's editor
+        if let Some(why) = p.open_for(root, &u["ops"]).filter(|_| !p.no_open_scripts) {
+            return json!({"unit": id, "error": why});
+        }
         let file = if u["blob"] == true { Some(download(base, session, job, id)) } else { None };
         st.written = true;
         // as the plugin: removals marked `afterRefs` wait for the references; their result
@@ -1854,6 +1872,9 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
             let mut can = if p.no_order { vec!["pivot"] } else { vec!["pivot", "order", "unuploaded"] };
             if !p.no_remove_units {
                 can.push("removeUnits");
+            }
+            if !p.no_order && !p.no_open_scripts {
+                can.push("openScripts");
             }
             r["features"] = json!(can);
         }
@@ -4567,6 +4588,60 @@ fn a_land_with_an_old_plugin_warns_that_mains_child_order_wasnt_applied() {
     // the unanchor landed, the order didn't
     assert_eq!(prop_at(&shared, "Workspace.Shelf.A", "Anchored"), Some(Variant::Bool(false)));
     assert_eq!(shelf_names(&shared), ["Generated", "Sign", "A", "B", "C"]);
+}
+
+/// With half of the unit in, the next land would take the rest of main's changes for a person's.
+#[test]
+fn a_unit_waits_whole_while_a_script_the_land_would_close_is_open() {
+    let home = temp_home("land-open-script");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    let source = |text: &str| Variant::String(text.into());
+    {
+        let mut p = copy.lock().unwrap();
+        let shelf = p.at("Workspace.Shelf");
+        p.dom.insert(shelf, InstanceBuilder::new("Script").with_name("Opener").with_property("Source", source("print(1)")));
+    }
+    pull_and_commit(&r, &repo, "a script");
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+    let now = || (shared.lock().unwrap().unit_bytes("shelf"), record(&attrs)["world"]["units"]["shelf"].clone());
+    let before = now();
+    {
+        let mut p = copy.lock().unwrap();
+        p.set("Workspace.Shelf.Opener", "Source", source("print(2)"));
+        p.set("Workspace.Shelf.Sign", "Anchored", Variant::Bool(false));
+    }
+    pull_and_commit(&r, &repo, "main changes it");
+    // someone has it open: it says which, and leaves the sign alone too
+    shared.lock().unwrap().open.insert("Workspace.Shelf.Opener".into());
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    let u = unit_state(&v, "shelf");
+    assert_eq!((code, u["state"].as_str()), (2, Some("notApplied")), "{v}");
+    let why = u["error"].as_str().unwrap();
+    assert!(why.contains("Workspace.Shelf.Opener is open in an editor in Studio; close it there") && why.contains("nothing of shelf was written; land again"), "{why}");
+    assert!(now() == before, "neither the unit nor its stamp changed");
+    // an older plugin doesn't look, open or not: no op that could close an editor is sent to it
+    shared.lock().unwrap().no_open_scripts = true;
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    let u = unit_state(&v, "shelf");
+    assert_eq!((code, u["state"].as_str()), (2, Some("refused")), "{v}");
+    let why = u["error"].as_str().unwrap();
+    assert!(why.contains("Shelf.Opener") && why.contains("too old") && why.contains("gate plugin install") && why.contains("restart its Studio"), "{why}");
+    assert!(now() == before, "neither the unit nor its stamp changed");
+    // closed, with the plugin up to date
+    {
+        let mut p = shared.lock().unwrap();
+        p.no_open_scripts = false;
+        p.open.clear();
+    }
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!(prop_at(&shared, "Workspace.Shelf.Opener", "Source"), Some(source("print(2)")));
+    assert_eq!(prop_at(&shared, "Workspace.Shelf.Sign", "Anchored"), Some(Variant::Bool(false)));
 }
 
 #[test]

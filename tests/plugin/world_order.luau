@@ -26,7 +26,7 @@ do
 	local moves = 0
 	ON_PARENT = function(i, to)
 		moves += 1
-		if to == nil and yard.PrimaryPart == i then
+		if to ~= yard and yard.PrimaryPart == i then
 			yard.PrimaryPart = nil
 		end
 	end
@@ -147,7 +147,7 @@ do
 	-- one that can't be taken out: said, and none of the others is lost
 	local stuck = big("stuck")
 	ON_PARENT = function(i, to)
-		if to == nil and i.Name == "K9" then
+		if to ~= stuck and i.Name == "K9" then
 			error("K9 is locked", 0)
 		end
 	end
@@ -169,8 +169,8 @@ do
 	-- a lone replace: Studio put the new one in the old one's slot, so main's order stands already.
 	-- Nothing else moves, whatever a person's part behind it holds.
 	local went = {}
-	local function look(i, to)
-		if to == nil then
+	local function look(i)
+		if i.Parent and i.Parent:GetAttribute("GateId") then -- it leaves its parent in the unit
 			table.insert(went, i.Name)
 		end
 	end
@@ -194,30 +194,35 @@ do
 	check(#went == 23 and not table.find(went, "K24"), "many children: the last one never left (" .. #went .. " did)")
 	ON_PARENT = nil
 
-	-- Studio closes the editor of a script that leaves the place: nothing moves while one is open
+	-- what moves never leaves the place: Studio would close the editor of a script in it
 	local desk = big("desk")
 	local door = make("Script", "Door", desk:FindFirstChild("K7"))
 	OPEN_DOCS[door] = {}
-	local first = { order("desk", ids({ "k1" }, { "k1" }), ids({}, {})) }
-	r = applyWorldOps(desk, first, nil, true, nil)
-	check(r[1].ok == false and r[1].reason == "Workspace.desk.K7.Door is open in an editor in Studio; close it there", "order: an open script holds it back (" .. tostring(r[1].reason) .. ")")
-	check(names(desk) == upper(ids({}, {})), "order: and nothing moved")
-	r = applyWorldOps(desk, { order("desk", ids({ "k23", "k24" }, { "k24", "k23" }), ids({}, {})) }, nil, true, nil)
-	check(r[1].ok == true and names(desk) == upper(ids({ "k23", "k24" }, { "k24", "k23" })), "order: one open in a child that stays doesn't (" .. tostring(r[1].reason) .. ")")
+	r = applyWorldOps(desk, { order("desk", ids({ "k1" }, { "k1" }), ids({}, {})) }, nil, true, nil)
+	check(r[1].ok == true and names(desk) == upper(ids({ "k1" }, { "k1" })), "order: an open script doesn't hold it back (" .. tostring(r[1].reason) .. ")")
+	check(OPEN_DOCS[door] ~= nil, "order: and its editor stays open")
 	OPEN_DOCS[door] = nil
+	local SS = game:GetService("ServerStorage")
+	check(SS:FindFirstChild("GateOrder") == nil, "order: and the folder they waited in is gone")
 
-	-- one that can't leave and another that can't come back: the reason names the one left outside
+	-- one that can't leave and another that can't come back: the reason names the one left outside,
+	-- and where it is
 	local two = big("two")
 	ON_PARENT = function(i, to)
-		if to == nil and i.Name == "K5" then
+		if to ~= two and i.Name == "K5" then
 			error("K5 is locked", 0)
-		elseif to ~= nil and i.Name == "K3" then
+		elseif to == two and i.Name == "K3" then
 			error("K3 can't go there", 0)
 		end
 	end
 	r = applyWorldOps(two, { order("two", ids({ "k1" }, { "k1" }), ids({}, {})) }, nil, true, nil)
 	ON_PARENT = nil
-	check(r[1].ok == false and string.find(tostring(r[1].reason), "K3 can't go there", 1, true) ~= nil and #two:GetChildren() == 23, "order: a child left outside is the one named (" .. tostring(r[1].reason) .. ")")
+	check(r[1].ok == false and r[1].reason == "error: K3 can't go there (ServerStorage.GateOrder holds what couldn't go back)" and #two:GetChildren() == 23, "order: a child left outside is the one named (" .. tostring(r[1].reason) .. ")")
+	local held = SS:FindFirstChild("GateOrder")
+	check(held ~= nil and names(held) == "K3", "order: and it is still in the place")
+	if held then
+		held:Destroy()
+	end
 
 	-- what a ProceduralModel generated is never moved
 	local shelf = make("ProceduralModel", "Shelf", WS, nil, { GateId = "shelf" })
@@ -232,7 +237,7 @@ do
 	check(r[1].ok == true and names(shelf) == "Generated,Y,X" and not genMoved, "order: the GeneratedFolder stays (" .. names(shelf) .. ")")
 	ON_PARENT = nil
 
-	-- Taking a part out of the DataModel and back re-activates its joints, and Studio may settle an
+	-- Taking a part out of the Workspace and back re-activates its joints, and Studio may settle an
 	-- unanchored welded part a little away: such an order is left as it is (done, reported skipped)
 	local function rig(name, anchored)
 		local m = make("WorldModel", name, WS, nil, { GateId = name })
@@ -276,10 +281,11 @@ do
 	-- anchored welded parts: reordered, and only the children that must move
 	local fixed, fp = rig("fixed", true)
 	make("WeldConstraint", "Weld", fp.A, { Part0 = fp.A, Part1 = fp.B })
-	moves = 0
+	went = {}
+	ON_PARENT = look
 	r = applyTo(fixed, { order("fixed", { "a", "b", "c" }, { "b", "c", "a" }) })
 	check(r[1].ok == true and r[1].skipped == nil, "order: anchored welded parts are reordered (" .. tostring(r[1].skipped) .. ")")
-	check(names(fixed) == "A,B,C" and moves == 4, "order: only B and C moved, A stayed (" .. names(fixed) .. ", " .. moves .. " parent writes)")
+	check(names(fixed) == "A,B,C" and table.concat(went, ",") == "B,C", "order: only B and C moved, A stayed (" .. names(fixed) .. ", " .. table.concat(went, ",") .. " moved)")
 
 	-- a disabled weld doesn't stop it
 	local off, op = rig("off", false)

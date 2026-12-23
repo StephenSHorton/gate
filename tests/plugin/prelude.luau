@@ -241,6 +241,9 @@ function methods:Destroy()
 	rawset(self, "_destroyed", true)
 end
 
+-- Scripts listed here count as open in an editor.
+OPEN_DOCS = {}
+
 local function setParent(i, p)
 	local old = rawget(i, "_parent")
 	-- `i` and everything under it, `i` first (for the Descendant signals)
@@ -272,6 +275,12 @@ local function setParent(i, p)
 	rawset(i, "_parent", p)
 	if p then
 		table.insert(p._children, i)
+	end
+	-- as Studio does: a script that leaves the place, even for a moment, has its editor closed
+	if not (p and (p == game or p:IsDescendantOf(game))) then
+		for _, d in moving do
+			OPEN_DOCS[d] = nil
+		end
 	end
 	fireLive(i, "Changed", "Parent")
 	a = p
@@ -559,8 +568,6 @@ run._extra.IsServer = function()
 	return false
 end
 local editor = service("ScriptEditorService")
--- Scripts listed here count as open in an editor.
-OPEN_DOCS = {}
 editor._extra.FindScriptDocument = function(_, s)
 	return OPEN_DOCS[s]
 end

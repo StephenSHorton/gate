@@ -6,6 +6,7 @@ do
 	local WS = game:GetService("Workspace")
 	CLASS_PROPS.Model = { PrimaryPart = NONE, WorldPivot = NONE }
 	CLASS_PROPS.WorldModel = CLASS_PROPS.Model
+	CLASS_PROPS.ProceduralModel = { Generator = false, PrimaryPart = NONE, WorldPivot = NONE }
 	-- As measured in Studio (12-23): a clone's PrimaryPart is its own child, and a model's
 	-- PrimaryPart is cleared as soon as the part leaves it, in the place or outside. Studio then
 	-- writes the pivot it had into the model, over any there; not when it was cleared before.
@@ -146,6 +147,27 @@ do
 		check(said(r) == "ok" and h:FindFirstChild("Door").PrimaryPart == nil, where .. ": none where main has none (" .. said(r) .. ")")
 		h:Destroy()
 
+		-- main's is a part its generator made, which carries the GateId of what it was cloned from:
+		-- the generator sets that one again, and what it cloned is no PrimaryPart
+		h = house(WS)
+		ours = house(nil, "ProceduralModel")
+		local made = ours:FindFirstChild("Door")
+		made.PrimaryPart = make("Part", "P2", make("GeneratedFolder", "Generated", made), nil, { GateId = "p2" })
+		r = apply(h, { { op = "replace", gid = "door", class = "ProceduralModel" } }, ours)
+		door = h:FindFirstChild("Door")
+		check(said(r) == "ok" and door.ClassName == "ProceduralModel" and door.PrimaryPart == nil, where .. ": a generated PrimaryPart isn't set to its template (" .. said(r) .. ", " .. tostring(door.PrimaryPart) .. ")")
+		h:Destroy()
+
+		-- main deletes the part a person made the PrimaryPart
+		h, old = house(WS)
+		old.PrimaryPart = old:FindFirstChild("P1")
+		h.PrimaryPart = old.PrimaryPart
+		h.WorldPivot = "a person's"
+		r = apply(h, { { op = "delete", gid = "p1", class = "Part", name = "P1", parent = "door" } }, nil)
+		check(said(r) == "ok" and #old:GetChildren() == 2 and old.PrimaryPart == nil and h.PrimaryPart == nil, where .. ": a deleted part is no PrimaryPart any more (" .. said(r) .. ")")
+		check(old.WorldPivot == nil and h.WorldPivot == "a person's", where .. ": and leaves every pivot as it was")
+		h:Destroy()
+
 		-- a reorder takes the PrimaryPart out and back
 		h, old = house(WS)
 		p2 = old:FindFirstChild("P2")
@@ -219,7 +241,7 @@ do
 		h, old = house(WS)
 		p2 = old:FindFirstChild("P2")
 		ON_PARENT = function(i, to)
-			if i == p2 and to then
+			if i == p2 and to == old then
 				error("P2 can't go there", 0)
 			end
 			clear(i, to)
@@ -228,6 +250,7 @@ do
 		ON_PARENT = clear
 		check(string.find(said(r), "P2 can't go there", 1, true) ~= nil and old.PrimaryPart == nil and h.PrimaryPart == nil, where .. ": a PrimaryPart left outside isn't pointed at (" .. said(r) .. ")")
 		h:Destroy()
+		game:GetService("ServerStorage"):FindFirstChild("GateOrder"):Destroy()
 
 		-- a script open in an editor isn't replaced or deleted: its document goes with it, and
 		-- can hold text the read didn't see. The other ops go in; closed, the next run does it.
@@ -245,8 +268,7 @@ do
 		r = apply(h, { delete }, nil)
 		check(said(r) == "Workspace.House.Door.Opener is open in an editor in Studio; close it there" and old.Parent == h, where .. ": what holds an open script isn't deleted (" .. said(r) .. ")")
 		-- what holds it can be replaced: the script goes straight over, and its editor stays
-		local made = house(nil, "WorldModel")
-		r = apply(h, { replaceDoor }, made)
+		r = apply(h, { replaceDoor }, house(nil, "WorldModel"))
 		door = h:FindFirstChild("Door")
 		check(said(r) == "ok" and door.ClassName == "WorldModel" and s.Parent == door, where .. ": the model around an open script is replaced (" .. said(r) .. ")")
 		OPEN_DOCS[s] = nil

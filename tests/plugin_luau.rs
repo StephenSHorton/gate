@@ -115,6 +115,14 @@ fn plugin_ops_keep_primary_parts_pivots_and_open_scripts() {
     run(&body, "ops-keep");
 }
 
+/// A unit half in would read as a person's edit at the next land, and an editor that closes takes
+/// what was typed in it along.
+#[test]
+fn plugin_leaves_a_unit_whole_while_a_script_it_would_close_is_open() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/open_scripts.luau")).unwrap();
+    run(&body, "open-scripts");
+}
+
 #[test]
 fn plugin_moves_a_procedural_model_with_what_it_generated() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/pivot.luau")).unwrap();

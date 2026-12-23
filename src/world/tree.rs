@@ -42,7 +42,7 @@ pub fn derived_root(parent_class: &str, class: &str) -> bool {
 /// them out. [`Tree::fingerprint`] (which lands stamp) keeps them; [`Tree::same_content`] doesn't.
 pub const CACHES: &[&str] = &["Dirty", "ModelMeshCFrame", "ModelMeshData", "ModelMeshSize", "OffCentered", "ScriptGuid", "SlimHash", "SlimNormalizationData"];
 
-/// Whether a property is one of the engine's [`CACHES`] (no class but those named there has
+/// Whether a property is one of the engine's [`CACHES`] (nothing else a unit can hold saves
 /// properties of these names).
 pub fn is_cache(prop: &str) -> bool {
     CACHES.contains(&prop)
