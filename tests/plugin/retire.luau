@@ -38,22 +38,27 @@ do
 		local u = { id="shelf", path="Workspace.Shelf", retire=true, identity=r.identity, expectFp=r.fp }
 		return runWorld("s", 2, {kind="apply", shared=true, lease=lease, units={u}})[1]
 	end
+	-- refused, for that reason and no other
+	local function kept(r, words, what)
+		local e = tostring(remove(r).error)
+		check(string.find(e, words, 1, true) ~= nil and unit.Parent == WS, what .. ": " .. e)
+	end
 	local r = read()
 	check(r.isolated and r.identity and unit.Parent == WS, "safe read " .. tostring(r.error or r.blocked))
-	check(remove(r).error and unit.Parent == WS, "no lease")
+	kept(r, "the land lease isn't this land's any more", "no lease")
 	SS:SetAttribute(lease.name, encodeJson({landId="retire", ["until"]=1e12}))
 	r = read()
 	unit.Parent = nil
 	unit = makeRoot()
-	check(remove(r).error and unit.Parent == WS, "same marks, new instance")
+	kept(r, "another instance stands there than the one gate read", "same marks, new instance")
 	r = read()
 	local child = make("Part","Extra",unit,nil,{ GateId="extra" })
-	check(remove(r).error and unit.Parent == WS, "edit after read")
+	kept(r, "it was changed right after gate read it", "edit after read")
 	child:Destroy()
 	r = read()
 	local link = make("ObjectValue","Link",WS)
 	link.Value = unit
-	check(remove(r).error and unit.Parent == WS, "new inbound reference")
+	kept(r, "Workspace.Link.Value points into the unit, at Workspace.Shelf", "new inbound reference")
 	link:Destroy()
 	local result = remove(read())
 	check(result.removed and not read().found, "verified removal " .. tostring(result.error))

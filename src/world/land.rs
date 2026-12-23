@@ -272,6 +272,45 @@ fn refs_at(repo: &Repo, sha: &str, file: &str) -> Vec<OutRef> {
     git(&repo.here, &["show", &format!("{sha}:{file}")]).ok().and_then(|t| parse_refs(&t, file).ok()).unwrap_or_default()
 }
 
+/// The file unit `id` landed from, at its stamp's commit: this project's, else (the project file
+/// moved since, or another project of this repo landed it) the only one. And its references
+/// sidecar, when one stands beside it.
+fn landed_file(repo: &Repo, project_rel: &str, id: &str, stamp: &Stamp) -> Option<(String, Option<String>)> {
+    if !crate::land::is_sha(&stamp.sha) {
+        return None;
+    }
+    let list = git(&repo.here, &["ls-tree", "-r", "-z", "--full-tree", &stamp.sha]).ok()?;
+    let files: Vec<(&str, &str)> = list.split('\0').filter_map(|l| l.split_once('\t')).filter_map(|(entry, path)| Some((path, entry.rsplit(' ').next()?))).collect();
+    let name = format!("units/{id}.rbxm");
+    let landed: Vec<&str> = files.iter().filter(|(p, blob)| *blob == stamp.blob && (*p == name || p.ends_with(&format!("/{name}")))).map(|(p, _)| *p).collect();
+    let own = world_dir_at(repo, &stamp.sha, project_rel).map(|dir| join_rel(&dir, &name));
+    let file = landed.iter().find(|p| Some(**p) == own.as_deref()).or(landed.first().filter(|_| landed.len() == 1))?;
+    let refs = format!("{}refs.json", file.strip_suffix("rbxm")?);
+    Some((file.to_string(), files.iter().any(|(p, _)| *p == refs).then_some(refs)))
+}
+
+/// The references out of unit `id` as Git has them at the commit it landed from, sorted (no sidecar
+/// beside its file: none). None when this clone can't say. The stamp's own list won't do: it is what
+/// the place held after the land, with a reference a person had pointed elsewhere.
+pub(super) fn landed_refs(repo: &Repo, project_rel: &str, id: &str, stamp: &Stamp) -> Option<Vec<OutRef>> {
+    let Some(refs) = landed_file(repo, project_rel, id, stamp)?.1 else { return Some(vec![]) };
+    let text = git(&repo.here, &["show", &format!("{}:{refs}", stamp.sha)]).ok()?;
+    parse_refs(&text, &refs).ok().map(sorted)
+}
+
+/// The `units.json` of another project of this repo that has unit `id` at `tip`, when that
+/// project's file is the one that landed: main never dropped the unit, this project just isn't its.
+pub fn declared_elsewhere(repo: &Repo, tip: &str, project_rel: &str, id: &str, stamp: &Stamp) -> Option<String> {
+    let (file, _) = landed_file(repo, project_rel, id, stamp)?;
+    let list = format!("{}units.json", file.strip_suffix(&format!("units/{id}.rbxm"))?);
+    if world_dir_at(repo, tip, project_rel).is_some_and(|dir| join_rel(&dir, "units.json") == list) {
+        return None;
+    }
+    let text = git(&repo.here, &["show", &format!("{tip}:{list}")]).ok()?;
+    // (only its ids: whatever else is wrong with that list, it still has the unit)
+    serde_json::from_str::<Vec<Value>>(&text).ok()?.iter().any(|u| u["id"] == id).then_some(list)
+}
+
 /// A unit's joints sidecar at `sha` (empty when it has none there).
 fn joints_at(repo: &Repo, sha: &str, file: &str) -> Vec<Joint> {
     git(&repo.here, &["show", &format!("{sha}:{file}")]).ok().and_then(|t| parse_joints(&t, file).ok()).unwrap_or_default()
@@ -328,7 +367,7 @@ fn short(s: &str) -> &str {
     &s[..s.len().min(7)]
 }
 
-fn texts(list: &[Value]) -> Vec<String> {
+pub(super) fn texts(list: &[Value]) -> Vec<String> {
     list.iter().filter_map(|c| c["text"].as_str().map(String::from)).collect()
 }
 
@@ -366,8 +405,9 @@ struct Merged {
     warnings: Vec<String>,
 }
 
-/// What changed in the outside references, `was` -> `now`, in words (empty: none).
-fn ref_changes(was: &[OutRef], now: &[OutRef]) -> Vec<String> {
+/// What changed in the outside references, `was` -> `now`, in words (empty: none). `name` words
+/// the instance that holds one ([`OutRef::instance`]).
+pub(super) fn ref_changes(was: &[OutRef], now: &[OutRef], name: impl Fn(&str) -> String) -> Vec<String> {
     let key = |r: &OutRef| (r.instance.clone(), r.property.clone());
     let mut keys: Vec<(String, String)> = was.iter().chain(now).map(key).collect();
     keys.sort();
@@ -376,7 +416,7 @@ fn ref_changes(was: &[OutRef], now: &[OutRef]) -> Vec<String> {
     keys.iter()
         .filter_map(|k| {
             let (a, b) = (target(was, k), target(now, k));
-            (a != b).then(|| format!("reference {}.{}: {a} -> {b}", k.0, k.1))
+            (a != b).then(|| format!("reference {}.{}: {a} -> {b}", name(&k.0), k.1))
         })
         .collect()
 }
@@ -751,6 +791,13 @@ fn generator_did(sources: [&Option<(String, String)>; 2], attr: &str, now: Optio
     }
 }
 
+/// [`generator_did`] for the module `target`: its source at the unit's last land (`was`) against
+/// the one at any of `code`, the commits whose code the place may hold.
+pub(super) fn generator_made(repo: &Repo, was: &str, code: &[&str], target: &str, attr: &str, now: Option<&Variant>) -> bool {
+    let old = module_source(repo, was, target);
+    code.iter().any(|sha| generator_did([&old, &module_source(repo, sha, target)], attr, now))
+}
+
 /// What follows each mention of the name `word` in `source` (Luau when `lua`, else TypeScript),
 /// outside comments (`// - Width: how wide` is no value). Mentions in strings still count.
 fn says<'a>(source: &'a str, word: &'a str, lua: bool) -> impl Iterator<Item = &'a str> {
@@ -891,7 +938,7 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
         )));
     }
     let refs_moved = match (stamp.and_then(|s| s.refs.as_deref()), &live.refs) {
-        (Some(was), Some(now)) => ref_changes(was, now),
+        (Some(was), Some(now)) => ref_changes(was, now, str::to_string),
         _ => vec![],
     };
     if force {
@@ -1656,6 +1703,60 @@ pub fn text(units: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dropped unit's references are read beside the file that landed, whichever project's it was.
+    #[test]
+    fn landed_refs_are_the_sidecar_beside_the_file_that_landed() {
+        let d = std::env::temp_dir().join(format!("gate-landed-refs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let put = |path: &str, text: &str| {
+            let file = d.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        for place in ["a", "b"] {
+            put(&format!("{place}/default.project.json"), r#"{"name":"t","gate":{"world":"world"},"tree":{}}"#);
+            // the same bytes in both places, references only in a
+            put(&format!("{place}/world/units/shelf.rbxm"), "shelf");
+        }
+        put("a/world/units/rack.rbxm", "rack");
+        for unit in ["shelf", "rack"] {
+            put(&format!("a/world/units/{unit}.refs.json"), &format!(r#"[{{"instance":"{unit}","property":"Generator","target":"RS.B"}},{{"instance":"{unit}","property":"Generator","target":"RS.A"}}]"#));
+        }
+        put("a/world/units.json", r#"[{"id":"shelf","path":"Workspace.X"},{"id":"rack","path":"Workspace.X"}]"#);
+        git(&d, &["init", "-q", "-b", "main"]).unwrap();
+        let commit = || {
+            git(&d, &["add", "-A"]).unwrap();
+            git(&d, &["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", "units"]).unwrap();
+            git(&d, &["rev-parse", "HEAD"]).unwrap()
+        };
+        let sha = commit();
+        let blob = |path: &str| git(&d, &["rev-parse", &format!("HEAD:{path}")]).unwrap();
+        let (shelf, rack) = (blob("a/world/units/shelf.rbxm"), blob("a/world/units/rack.rbxm"));
+        let repo = Repo { here: d.clone(), common: d.join(".git"), main_worktree: d.clone() };
+        let stamp = |blob: &str, sha: &str| Stamp { path: "Workspace.X".into(), blob: blob.into(), fp: "f".into(), sha: sha.into(), refs: None, settled: None, live: vec![] };
+        let targets = |project: &str, id: &str, blob: &str, sha: &str| {
+            landed_refs(&repo, project, id, &stamp(blob, sha)).map(|l| l.into_iter().map(|r| r.target).collect::<Vec<_>>())
+        };
+        let both = Some(vec!["RS.A".to_string(), "RS.B".to_string()]);
+        assert_eq!(targets("a/default.project.json", "shelf", &shelf, &sha), both);
+        assert_eq!(targets("b/default.project.json", "shelf", &shelf, &sha), Some(vec![]));
+        // the project file has another name since: found while only one file can be it
+        assert_eq!(targets("a/place.project.json", "rack", &rack, &sha), both);
+        assert_eq!(targets("a/place.project.json", "shelf", &shelf, &sha), None);
+        // another version of the file, or a commit this clone lacks
+        assert_eq!(targets("a/default.project.json", "shelf", &rack, &sha), None);
+        assert_eq!(targets("a/default.project.json", "shelf", &shelf, &"0".repeat(40)), None);
+        // to b, a's rack looks dropped, but a still has it; the shelf that landed is b's own
+        let elsewhere = |tip: &str, project: &str, id: &str, blob: &str| declared_elsewhere(&repo, tip, project, id, &stamp(blob, &sha));
+        assert_eq!(elsewhere(&sha, "b/default.project.json", "rack", &rack).as_deref(), Some("a/world/units.json"));
+        assert_eq!(elsewhere(&sha, "b/default.project.json", "shelf", &shelf), None);
+        assert_eq!(elsewhere(&sha, "a/default.project.json", "rack", &rack), None);
+        // until a drops it too
+        put("a/world/units.json", "[]");
+        assert_eq!(elsewhere(&commit(), "b/default.project.json", "rack", &rack), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn only_removals_on_a_re_pointed_generator_wait_for_the_refs() {

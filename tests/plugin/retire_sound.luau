@@ -37,8 +37,9 @@ do
 	local sound = make("Sound", "Music", WS)
 	sound.SoundGroup = unit
 	local blocked = read()
-	check(not blocked.isolated and string.find(blocked.blocked or "", "Sound.SoundGroup", 1, true), "sound reference " .. tostring(blocked.blocked))
-	check(remove(r).error and unit.Parent == WS and sound.SoundGroup == unit, "late sound link protected")
+	local words = "Workspace.Music.SoundGroup points into the unit, at Workspace.Shelf"
+	check(not blocked.isolated and string.find(blocked.blocked or "", words, 1, true), "sound reference " .. tostring(blocked.blocked))
+	check(string.find(tostring(remove(r).error), words, 1, true) and unit.Parent == WS and sound.SoundGroup == unit, "late sound link protected")
 	sound:Destroy()
 	r = read()
 	check(r.isolated, "link gone")
@@ -46,8 +47,9 @@ do
 	CLASS_PROPS.Sound.SoundGroup = nil
 	local unreadable = make("Sound", "Unreadable", WS)
 	local failed = read()
-	check(not failed.isolated and failed.blocked ~= nil, "failed reference read refused")
-	check(remove(r).error and unit.Parent == WS, "failed reference read before removal")
+	words = "Workspace.Unreadable.SoundGroup can't be read, so gate can't tell whether it uses the unit: "
+	check(not failed.isolated and string.find(failed.blocked or "", words, 1, true), "failed reference read refused: " .. tostring(failed.blocked))
+	check(string.find(tostring(remove(r).error), words, 1, true) and unit.Parent == WS, "failed reference read before removal")
 end
 if FAILS > 0 then error(FAILS .. " plugin check(s) failed") end
 print("all plugin checks passed")

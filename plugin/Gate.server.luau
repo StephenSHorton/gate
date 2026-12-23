@@ -4044,9 +4044,10 @@ end
 -- Adds to `refs` and `joints` the recorded ones (`u.oldRefs`, `u.oldJoints`: the unit's refs.json
 -- and joints.json) this place can't hold: the holder is there and empty (no joint of that name and
 -- class), and the target (the outside part) isn't in the place, so a push or land left it out. One
--- whose holder is gone, or that was cleared, deleted or re-pointed, isn't added. (In a table: the
--- chunk is near Luau's 200 locals.)
-function RefWalk.keepRecorded(root: Instance, u: any, refs: { any }, joints: { any }, warnings: { string }, where: string)
+-- whose holder is gone, or that was cleared, deleted or re-pointed while its target stands, isn't
+-- added. `retiring`: a unit main dropped, whose target this land or an earlier one deleted. (In a
+-- table: the chunk is near Luau's 200 locals.)
+function RefWalk.keepRecorded(root: Instance, u: any, refs: { any }, joints: { any }, warnings: { string }, where: string, retiring: boolean?)
 	local live = byGid(root)
 	for _, j in (if type(u.oldJoints) == "table" then u.oldJoints else {}) do
 		local parent = live[tostring(j.parent)]
@@ -4077,7 +4078,16 @@ function RefWalk.keepRecorded(root: Instance, u: any, refs: { any }, joints: { a
 				return (holder :: any)[x.property]
 			end)
 			local empty = okRead and (cur == nil or (typeof(cur) == "Instance" and not cur:IsDescendantOf(game)))
-			if empty and not resolveUnitPath(tostring(x.target)) then
+			local at, why = resolveUnitPath(tostring(x.target))
+			local keep = not at
+			if retiring and cur ~= nil then
+				-- it still names the instance that went, whatever has its place now. With one of its kind
+				-- there the model named another: a person's copy of the script, gone since
+				keep = empty and not why and cur.Name == string.match(tostring(x.target), "[^%.]*$") and not (at and at.ClassName == cur.ClassName)
+			elseif retiring then
+				keep = not at and not why
+			end
+			if empty and keep then
 				table.insert(refs, { instance = x.instance, property = x.property, target = x.target })
 				table.insert(warnings, pathOf(holder) .. "." .. tostring(x.property) .. ": kept the recorded reference to " .. tostring(x.target) .. ", which isn't in " .. where)
 			end
@@ -4550,93 +4560,233 @@ function Assets.run(forSession: string, units: { any }): { any }
 end
 
 -- Retirement reads never mark a root. A copied mark at the same path is not the
--- same instance. Keep weak identities and only the last removal candidate's bytes.
-RefWalk.identities = setmetatable({}, { __mode = "k" })
+-- same instance. The keys are strong: Studio's collector takes an instance out of a weak
+-- table once nothing else in Luau holds it, though it still stands in the place. A root that
+-- left goes with the next new one. Only the last removal candidate's bytes are kept.
+RefWalk.identities = {} :: { [Instance]: string }
 RefWalk.serial = 0
 function RefWalk.identity(root: Instance): string
 	if not RefWalk.identities[root] then
+		for other in RefWalk.identities do
+			if not other:IsDescendantOf(game) then
+				RefWalk.identities[other] = nil
+			end
+		end
 		RefWalk.serial += 1
 		RefWalk.identities[root] = CLIENT .. "/" .. tostring(RefWalk.serial)
 	end
 	return RefWalk.identities[root]
 end
 
-function RefWalk.blockRemoval(root: Instance, u: any, properties: any): string?
-	if findUnit(u, false) ~= root or resolveUnitPath(u.path) ~= root or pathOf(root) ~= u.path
-		or root.Parent == game or not RefWalk.inPlace(root) or not gidOf(root) then
-		return "ambiguous, moved or unmarked root"
+-- References as one text: whether two reads found the same ones.
+function RefWalk.refsText(refs: { any }): string
+	local lines = {}
+	for _, x in refs do
+		table.insert(lines, tostring(x.instance) .. "\0" .. tostring(x.property) .. "\0" .. tostring(x.target))
 	end
-	if Models.openInside(root) or #Assets.find(root) > 0 then
-		return "open script or unuploaded content"
-	end
-	local targets = { [root] = true }
-	for _, d in root:GetDescendants() do
-		if d:HasTag(GATE_UNIT) or d:GetAttribute(GATE_UNIT) ~= nil then
-			return "nested unit"
+	table.sort(lines)
+	return table.concat(lines, "\n")
+end
+
+-- Whether what stands at the path of a dropped unit may still be that unit, though nothing in the
+-- place is marked as it: half the mark, or GateIds on it or right under it. Cleaning up tags or
+-- attributes, or grouping it anew, takes the mark off.
+function RefWalk.lostMark(u: any): boolean
+	local above, name = string.match(u.path, "^(.+)%.([^%.]+)$")
+	local parent = if above then (resolveUnitPath(above)) else nil
+	local at = parent
+	while at do
+		if at:GetAttribute(GATE_UNIT) ~= nil then
+			return false -- it stands in another unit: that one's
 		end
-		targets[d] = true
+		at = at.Parent
 	end
-	local ids = {}
-	for d in targets do
-		local id = gidOf(d)
-		if not d.Archivable or not id or id == "" or ids[id] or derivedRoot(d) then
-			return "untracked, duplicate, generated or non-archivable content"
-		end
-		ids[id] = true
-	end
-	local _, insts = scan(root)
-	local warnings = {}
-	if #outsideRefs(root, insts, warnings) > 0 or #outsideJoints(root, insts, warnings) > 0 or #warnings > 0 then
-		return "references or joints leave the unit"
-	end
-	-- Retirement alone uses Gate's reflected class inventory. Read current holders
-	-- without yielding. An unknown class or a failed read cannot prove isolation.
-	local function check(holder: Instance)
-		local names = properties[holder.ClassName]
-		assert(type(names) == "table", "unknown reference properties for " .. holder.ClassName)
-		for _, name in names do
-			local target = RefWalk.read(holder, name)
-			if target ~= nil and (targets[holder] == true) ~= (targets[target] == true) then
-				error(holder.ClassName .. "." .. name .. " crosses the unit boundary", 0)
+	for _, i in if parent then parent:GetChildren() else {} do
+		local mark = i:GetAttribute(GATE_UNIT)
+		if i.Name == name and (mark == nil or mark == "" or mark == u.id) then
+			if mark ~= nil or i:HasTag(GATE_UNIT) or gidOf(i) then
+				return true
+			end
+			for _, c in i:GetChildren() do
+				if gidOf(c) and c:GetAttribute(GATE_UNIT) == nil then
+					return true
+				end
 			end
 		end
 	end
-	for _, service in game:GetChildren() do
-		if RefWalk.IN[service.ClassName] then
-			check(service)
-			for _, holder in service:GetDescendants() do
-				check(holder)
+	return false
+end
+
+-- What another repository landed at, above or under unit `u`'s path, in words; nil when nothing.
+-- `u.record`: this project's own landed record.
+function RefWalk.landedElse(u: any): string?
+	for name, value in ServerStorage:GetAttributes() do
+		if string.sub(name, 1, 11) == "GateLanded_" and name ~= u.record then
+			local ok, other = pcall(function()
+				return HttpService:JSONDecode(value)
+			end)
+			if not ok then
+				return "ServerStorage." .. name .. " doesn't read, so gate can't tell what another repository landed here"
+			end
+			for id, managed in (other.world and other.world.units) or {} do
+				local at = tostring(managed.path)
+				if id == u.id or string.find(at .. ".", u.path .. ".", 1, true) == 1 or string.find(u.path .. ".", at .. ".", 1, true) == 1 then
+					return "another repository landed unit " .. id .. " at " .. at .. " too (ServerStorage." .. name .. ")"
+				end
 			end
 		end
 	end
 	return nil
 end
 
-function RefWalk.retire(forSession: string, u: any, st: any): any
-	local candidate = RefWalk.candidate
-	RefWalk.candidate = nil
-	local root = findUnit(u, false)
-	assert(root and candidate and candidate.session == forSession and candidate.id == u.id
-		and candidate.identity == u.identity and RefWalk.identity(root) == u.identity, "retirement identity changed")
-	local now = serializeSettled(root)
-	assert(buffer.tostring(now) == candidate.bytes and fingerprint(now) == u.expectFp, "unit changed before removal")
-	-- No yield from the last serialization through the identity, references and lease checks.
-	local blocked = RefWalk.blockRemoval(root, u, candidate.properties)
-	assert(not blocked, blocked or "unsafe removal")
-	RefWalk.connected(forSession)
-	assert(not landLeaseLost(st.lease), "lost retirement lease")
-	local record = attrText("GateLanded_" .. string.sub(st.lease.name, 15))
-	assert(record and record == st.lease.record, "landed inventory changed")
-	local stamp = HttpService:JSONDecode(record).world.units[u.id]
-	assert(stamp.path == u.path, "not the stamped path")
-	for name, value in ServerStorage:GetAttributes() do
-		if string.sub(name, 1, 11) == "GateLanded_" and name ~= "GateLanded_" .. string.sub(st.lease.name, 15) then
-			local other = HttpService:JSONDecode(value)
-			for id, managed in (other.world and other.world.units) or {} do
-				assert(id ~= u.id and managed.path ~= u.path, "another repository manages this root")
+-- Why unit `u` may not be removed at `root`, in words for whoever asked; nil when it may.
+-- `properties`: the reference properties of every class gate knows (src/world/retire.rs). Never
+-- yields: it is asked for the plan, and again right before the removal.
+function RefWalk.blockRemoval(root: Instance, u: any, properties: any): string?
+	local there, twice = resolveUnitPath(u.path)
+	if findUnit(u, false) ~= root or there ~= root or pathOf(root) ~= u.path then
+		return twice or "it isn't the one thing at " .. u.path .. " any more (moved or renamed): put it back"
+	end
+	if root.Parent == game or not RefWalk.inPlace(root) or not gidOf(root) or derivedRoot(root) then
+		return "it has no GateId, or stands where gate removes nothing (a service, or something generated)"
+	end
+	local open = Models.openInside(root)
+	if open then
+		return (string.gsub(open, "then push again$", "then land again"))
+	end
+	local made = Assets.find(root)
+	if #made > 0 then
+		return "it holds content that isn't uploaded, so Git can't have it: " .. Assets.words(made)
+	end
+	local inside: { [Instance]: boolean } = {}
+	local all = root:GetDescendants()
+	table.insert(all, root)
+	for _, d in all do
+		if d ~= root and (d:HasTag(GATE_UNIT) or d:GetAttribute(GATE_UNIT) ~= nil) then
+			return "another unit's root is in it: " .. pathOf(d) .. ". Move that one out first, then land again"
+		end
+		-- StarterGui points at one in two properties no plugin may read.
+		if d.ClassName == "StyleSheet" then
+			return "it holds a StyleSheet (" .. pathOf(d) .. "), and Studio lets no plugin see whether StarterGui uses it"
+		end
+		if d.ClassName == "MaterialVariant" and d:IsDescendantOf(game:GetService("MaterialService")) then
+			return "it holds a MaterialVariant (" .. pathOf(d) .. "): parts and terrain use one by its name, and gate sees only references"
+		end
+		inside[d] = true
+	end
+	-- (gate 1.13.0 doesn't say which record is its own; the removal itself always knows)
+	local other = if type(u.record) == "string" then RefWalk.landedElse(u) else nil
+	if other then
+		return other
+	end
+	-- What a ProceduralModel built goes with it, without ids of its own (it may carry its templates').
+	-- Only while the model names what built it (a script that went too, until the place is opened
+	-- anew): clearing Generator is how Roblox says to keep hand work, and nobody would see a change.
+	local ids, stray = {}, nil :: string?
+	eachOwnInstance(root, function(d)
+		local id = gidOf(d) or ""
+		if stray then
+			return
+		elseif not d.Archivable then
+			stray = pathOf(d) .. " is never saved (its Archivable is off), so Git can't have it"
+		elseif d:GetAttribute(LAND_STAMP) ~= nil then
+			stray = pathOf(d) .. " is a script that a land's code put there, so gate won't remove this unit. Take the script's mapping out of its project (or a land puts it back), delete the unit by hand in the shared Studio (with the person's yes) and land again"
+		elseif id == "" then
+			stray = pathOf(d) .. " has no GateId, so Git doesn't have it"
+		elseif ids[id] then
+			local first = pathOf(ids[id])
+			stray = pathOf(d) .. " has the GateId of " .. (if first == pathOf(d) then "another of that name" else first) .. ", so Git has only one of them"
+		elseif d.ClassName == "ProceduralModel" and RefWalk.read(d, "Generator") == nil then
+			for _, c in d:GetChildren() do
+				if derivedRoot(c) and #c:GetChildren() > 0 then
+					stray = pathOf(d) .. " has generated parts but no Generator: nothing would make them again, and gate can't tell whether someone changed them"
+				end
 			end
 		end
+		ids[id] = d
+	end)
+	if stray then
+		return stray
 	end
+	-- Nothing else may point into it, and it may point at nothing else in the place, but for the
+	-- script that built a model in it: removing the model only ends that use. A class gate doesn't
+	-- know, or a property Studio won't read, can't prove that.
+	local at: Instance, prop: string? = root, nil
+	local okLook, tie = pcall(function(): string?
+		for _, service in RefWalk.services() do
+			local holders = service:GetDescendants()
+			table.insert(holders, service)
+			for _, holder in holders do
+				at, prop = holder, nil
+				local names = properties[holder.ClassName]
+				if type(names) ~= "table" then
+					return pathOf(holder) .. " is a " .. holder.ClassName .. ", a class this gate doesn't know, so it can't tell whether that uses the unit (a newer gate may)"
+				end
+				for _, name in names do
+					prop = name
+					local target = RefWalk.read(holder, name)
+					if target == nil or inside[holder] == inside[target] then
+						continue
+					elseif inside[target] then
+						return pathOf(holder) .. "." .. name .. " points into the unit, at " .. pathOf(target)
+					elseif name == "Generator" and holder.ClassName == "ProceduralModel" then
+						continue
+					elseif target:IsDescendantOf(game) then
+						return pathOf(holder) .. "." .. name .. " points out of the unit, at " .. pathOf(target)
+					elseif holder:IsA("JointInstance") then
+						-- (`outsideJoints` counts it all the same)
+						return pathOf(holder) .. "." .. name .. " points out of the unit, at " .. target.Name .. ", which isn't in the place any more"
+					end
+				end
+			end
+		end
+		return nil
+	end)
+	if not okLook then
+		return pathOf(at) .. (if prop then "." .. prop else "") .. " can't be read, so gate can't tell whether it uses the unit: " .. cleanMessage(tie)
+	elseif tie then
+		return tie
+	end
+	-- (once more by a land's own rules, which also name what no path finds alone)
+	local _, insts = scan(root)
+	local warnings = {}
+	for _, x in outsideRefs(root, insts, warnings) do
+		if x.property ~= "Generator" then
+			return "its " .. x.property .. " (" .. x.instance .. ") points out of the unit, at " .. x.target
+		end
+	end
+	local joint = outsideJoints(root, insts, warnings)[1]
+	return if joint then "joint " .. joint.name .. " ties it to a part outside the unit" else warnings[1]
+end
+
+function RefWalk.retire(forSession: string, u: any, st: any): any
+	-- (not `assert`: that puts the script's name and line in front of the words)
+	local function must(ok: any, why: string?)
+		if not ok then
+			error(why, 0)
+		end
+	end
+	local candidate = RefWalk.candidate
+	RefWalk.candidate = nil
+	local root = findUnit(u, false) :: Instance
+	must(root and candidate and candidate.session == forSession and candidate.id == u.id
+		and candidate.identity == u.identity and RefWalk.identity(root) == u.identity, "another instance stands there than the one gate read")
+	local now = serializeSettled(root)
+	must(buffer.tostring(now) == candidate.bytes and fingerprint(now) == u.expectFp, "it was changed right after gate read it")
+	-- No yield from the last serialization through the identity, references and lease checks.
+	local own = "GateLanded_" .. string.sub(st.lease.name, 15)
+	local blocked = RefWalk.blockRemoval(root, { id = u.id, path = u.path, record = own }, candidate.properties)
+	must(not blocked, blocked)
+	local _, insts = scan(root)
+	local refs = outsideRefs(root, insts)
+	RefWalk.keepRecorded(root, { oldRefs = candidate.oldRefs }, refs, {}, {}, "the place", true)
+	must(RefWalk.refsText(refs) == candidate.refs, "a Generator in it was pointed elsewhere right after gate read it")
+	RefWalk.connected(forSession)
+	must(not landLeaseLost(st.lease), "the land lease isn't this land's any more")
+	local record = attrText(own)
+	must(record and record == st.lease.record, "the place's landed record changed meanwhile")
+	local stamp = HttpService:JSONDecode(record).world.units[u.id]
+	must(stamp and stamp.path == u.path, "the place's landed record has no unit " .. u.id .. " at " .. u.path)
 	root:Destroy()
 	st.written = true
 	local left, why = findUnit(u, false)
@@ -4688,13 +4838,15 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 	if shared and kind == "read" and u.retirement == true then
 		r.retirement = true
 		if root then
-			assert(resolveUnitPath(u.path) == root and gidOf(root), "ambiguous or moved retirement root")
+			-- (by its mark, wherever it stands now: only a removal minds)
 			r.identity = RefWalk.identity(root)
 			if u.checkRemoval then
 				local ok, reason = pcall(RefWalk.blockRemoval, root, u, u.referenceProperties)
 				r.blocked = if ok then reason else cleanMessage(reason)
 				r.isolated = ok and reason == nil
 			end
+		else
+			r.lostMark = RefWalk.lostMark(u)
 		end
 	end
 	if shared and kind == "pull" and not root and why and string.find(why, "isn't marked as unit", 1, true) then
@@ -4979,8 +5131,10 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 	local budget = if type(st.live) == "table" and type(st.live.budget) == "table" then st.live.budget else nil
 	if shared then
 		-- what this plugin can do that an older one can't (src/world/land.rs PIVOT_FEATURE)
-		-- (`unuploaded`: its adopts, pulls and live reads list content that isn't uploaded)
-		r.features = { "pivot", "order", "unuploaded" }
+		-- (`unuploaded`: its adopts, pulls and live reads list content that isn't uploaded;
+		-- `removeUnits`: it removes a landed unit, with what a ProceduralModel built, and knows its
+		-- root for as long as that stands, src/world/retire.rs)
+		r.features = { "pivot", "order", "unuploaded", "removeUnits" }
 		-- the outside references the place holds now: a land stamps them, and the next one
 		-- compares (they serialize as nil, so the fingerprint can't see a person re-point one)
 		if budget and type(budget.instances) == "number" then
@@ -4997,6 +5151,11 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		-- (a pull's first half listed them, with the recorded ones it keeps)
 		if kind ~= "pull" or r.refs == nil then
 			r.refs = outsideRefs(root, insts, if st.live then warnings else nil)
+		end
+		if r.retirement then
+			-- the script that built a model in it may be gone already, deleted by the same land:
+			-- the model still points at it, which is nobody's edit
+			RefWalk.keepRecorded(root, u, r.refs, {}, {}, "the place", true)
 		end
 		if st.live then
 			-- the joints sidecar too (a pull's first half reads them already)
@@ -5025,7 +5184,7 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		return
 	end
 	if r.retirement and r.isolated then
-		RefWalk.candidate = { properties = u.referenceProperties, session = forSession, id = u.id, identity = r.identity, bytes = buffer.tostring(b) }
+		RefWalk.candidate = { properties = u.referenceProperties, session = forSession, id = u.id, identity = r.identity, bytes = buffer.tostring(b), oldRefs = u.oldRefs, refs = RefWalk.refsText(r.refs) }
 	end
 	upload(forSession, job, u.id, b)
 	local fp = fingerprint(b)

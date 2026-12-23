@@ -307,7 +307,8 @@ fn retirement_fixture(body: &str, name: &str) {
         }
         fixture.push_str("},\n");
     }
-    fixture.push_str("}\nCLASS_PROPS.Terrain.AssemblyRootPart = NONE\n");
+    // (a class whose reflected properties the stand-in lacks refuses every removal by itself)
+    fixture.push_str("}\nCLASS_PROPS.Terrain.AssemblyRootPart = NONE\nCLASS_PROPS.Part.AssemblyRootPart = NONE\n");
     fixture.push_str(body);
     run(&fixture, name);
 }
@@ -320,4 +321,9 @@ fn plugin_retirement_rechecks_identity_edits_references_and_lease() {
 #[test]
 fn plugin_retirement_protects_sound_group_and_refuses_failed_reads() {
     retirement_fixture(include_str!("plugin/retire_sound.luau"), "retire-sound");
+}
+
+#[test]
+fn plugin_retirement_takes_what_a_model_built_and_its_generator_reference() {
+    retirement_fixture(include_str!("plugin/retire_generated.luau"), "retire-generated");
 }

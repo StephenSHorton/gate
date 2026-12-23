@@ -977,6 +977,25 @@ do
 	end
 end
 
+-- Studio's collector takes an instance out of a weak table as soon as nothing else in Luau holds
+-- it, though it still stands in the place (seen in a real Studio, 12-22). `collectInstances()` does
+-- that to every weak table the plugin made.
+WEAK_TABLES = {}
+do
+	local plain = setmetatable
+	setmetatable = function(t, meta)
+		if type(meta) == "table" and meta.__mode then
+			table.insert(WEAK_TABLES, t)
+		end
+		return plain(t, meta)
+	end
+end
+function collectInstances()
+	for _, t in WEAK_TABLES do
+		table.clear(t)
+	end
+end
+
 -- Test helpers.
 ON_SET = nil
 function make(class: string, name: string, parent: any, props: { [string]: any }?, attrs: { [string]: any }?)

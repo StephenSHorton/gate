@@ -57,7 +57,7 @@ pub fn attached(now: &Tree, after: &Tree) -> Attached {
 /// `now` and `after` with what Studio's attach set made alike: the `Handle`'s `CFrame` taken from
 /// `after`, a joint both hold without its join properties, a joint Studio made fresh (no
 /// `GateId`) left out, and with it one it replaced. None when no accessory was attached.
-fn normalized(now: &Tree, after: &Tree) -> Option<(Tree, Tree, Attached)> {
+pub(super) fn normalized(now: &Tree, after: &Tree) -> Option<(Tree, Tree, Attached)> {
     // Most differing units have no accessory. Avoid cloning both trees for those.
     if !after.nodes.iter().any(|node| node.name == "Handle") {
         return None;

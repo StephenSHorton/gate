@@ -47,6 +47,11 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 /// One git run in `dir` (never prompts), traced and, in unit tests, counted.
 fn spawn(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    spawn_with(dir, args, &[])
+}
+
+/// [`spawn`] with environment variables of its own.
+fn spawn_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<std::process::Output, String> {
     #[cfg(test)]
     SPAWNS.with(|n| n.set(n.get() + 1));
     let t = Instant::now();
@@ -56,6 +61,7 @@ fn spawn(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("git: {e}"))?;
@@ -90,6 +96,14 @@ pub fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         remember(k, res.clone());
     }
     res
+}
+
+/// The blob `blob` as this clone holds it: no replacement object, and nothing fetched for it. The
+/// second goes by environment: git before 2.45 (Apple's, say) refuses the option it doesn't know,
+/// and only ignores the variable.
+pub fn git_own_blob(dir: &Path, blob: &str) -> Option<Vec<u8>> {
+    let out = spawn_with(dir, &["--no-replace-objects", "cat-file", "blob", blob], &[("GIT_NO_LAZY_FETCH", "1")]).ok()?;
+    out.status.success().then_some(out.stdout)
 }
 
 /// Runs git in `dir` with `input` on stdin (`hash-object --stdin-paths`, `cat-file --batch`);
@@ -1102,6 +1116,22 @@ mod tests {
         let n = spawns();
         assert_eq!(git_bytes(&d, &["ls-tree", "-r", "-z", "--full-tree", &c]).unwrap(), first);
         assert_eq!(spawns(), n, "the repeat came from the memo");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn git_own_blob_reads_the_object_itself() {
+        let d = scratch("own-blob");
+        git(&d, &["init", "-q"]).unwrap();
+        let blob = |text: &str| {
+            std::fs::write(d.join("f"), text).unwrap();
+            git(&d, &["hash-object", "-w", "f"]).unwrap()
+        };
+        let (landed, other) = (blob("landed"), blob("other"));
+        git(&d, &["replace", &landed, &other]).unwrap();
+        assert_eq!(git_bytes(&d, &["cat-file", "blob", &landed]).unwrap(), b"other");
+        assert_eq!(git_own_blob(&d, &landed).as_deref(), Some(&b"landed"[..]));
+        assert_eq!(git_own_blob(&d, &"0".repeat(40)), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 
