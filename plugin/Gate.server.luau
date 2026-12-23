@@ -3043,8 +3043,10 @@ function RefWalk.read(d: any, prop: string): any
 	return d[prop]
 end
 
--- The REF_PROPS `d` has, by class: asking for one it lacks errors, which is slow. (A value that
--- isn't an instance, like a StringValue's, never becomes one.)
+-- The REF_PROPS `d` has, by class: asking for one it lacks errors, and a failed read is slow
+-- (0.6 ms on a Mac). Never ask every instance for all of REF_PROPS: a gym's 100,000 instances
+-- froze a copy's Studio for minutes that way. (A value that isn't an instance, like a
+-- StringValue's, never becomes one.)
 function RefWalk.propsOf(d: Instance): { string }
 	local class = d.ClassName
 	local known = RefWalk.props[class]
@@ -3878,7 +3880,7 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		local all = root:GetDescendants()
 		table.insert(all, root)
 		for _, d in all do
-			for _, prop in REF_PROPS do
+			for _, prop in RefWalk.propsOf(d) do
 				pcall(function()
 					local v = (d :: any)[prop]
 					if typeof(v) == "Instance" and not v:IsDescendantOf(game) then
@@ -3972,7 +3974,7 @@ local function outsideRefs(root: Instance, insts: { Instance }, warnings: { stri
 		if i:IsA("JointInstance") and (outside((i :: any).Part0) or outside((i :: any).Part1)) then
 			continue
 		end
-		for _, prop in REF_PROPS do
+		for _, prop in RefWalk.propsOf(i) do
 			local ok, v = pcall(function()
 				return (i :: any)[prop]
 			end)
