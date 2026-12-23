@@ -223,9 +223,24 @@ pub fn pids_named(name: &str) -> Result<Vec<u32>, String> {
     Ok(snap.procs.iter().map(|p| p.id.pid).filter(named).collect())
 }
 
-/// The same with each one's arguments (`args[0]` is the program); none if they can't be read.
+/// The same with each one's arguments (`args[0]` is the program); none if they can't be read. For
+/// a moment that is so of any that is starting or ending: it is asked again, and left out once it
+/// has ended.
 pub fn list_named(name: &str) -> Result<Vec<(u32, Vec<String>)>, String> {
-    Ok(pids_named(name)?.into_iter().map(|p| (p, args_of(p).map(|a| a.args).unwrap_or_default())).collect())
+    let with_args = |pid: u32| {
+        let mut waits = [5, 10, 20, 40, 80].into_iter();
+        loop {
+            if let Some(a) = args_of(pid) {
+                return Some((pid, a.args));
+            }
+            if look(pid) == Look::Gone {
+                return None;
+            }
+            let Some(ms) = waits.next() else { return Some((pid, vec![])) };
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    };
+    Ok(pids_named(name)?.into_iter().filter_map(with_args).collect())
 }
 
 /// The paths of the files a process has open; those that can't be read are left out.

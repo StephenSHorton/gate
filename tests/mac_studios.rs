@@ -18,11 +18,13 @@ use gate_mac::sys;
 use gate_mac::wire::{Ask, Asked, Say, Start, WIRE};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const ROUTES: [&str; 2] = ["exec", "open"];
@@ -62,6 +64,18 @@ fn signal_id(what: &str, id: Id) {
     signal(what, id.pid as i64);
 }
 
+/// A port nobody listens on. A program that another test starts while this one opens its listener
+/// can take the listener along (macOS can't open one closed to children in a single step) and
+/// would hold the port against the serve that is to have it.
+fn free_port() -> u16 {
+    loop {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        if TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return port;
+        }
+    }
+}
+
 /// Processes to end when the test does, however it does.
 #[derive(Default)]
 struct Tidy(Vec<Id>);
@@ -85,7 +99,7 @@ impl Home {
     fn new(name: &str, route: &str) -> Home {
         let dir = temp_folder(&format!("gate-it-mac-{name}-{route}"));
         std::fs::create_dir_all(dir.join(".gate")).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         assert_ne!(port, gate::DEFAULT_PORT);
         let mut home = Home { dir, env: vec![], port };
         home.budget(json!({}));
@@ -201,7 +215,7 @@ impl Home {
 
     fn serve(&self) -> Serve {
         let s = self.spawn_serve();
-        until("gate serve answers", 20, || std::net::TcpStream::connect(("127.0.0.1", self.port)).is_ok());
+        until("gate serve answers", 20, || TcpStream::connect(("127.0.0.1", self.port)).is_ok());
         // it listens a moment before it has swept: the list waits for that
         until("gate serve runs copies", 20, || self.gate(&["copy", "list"]).1["serve"] == true);
         s
@@ -961,6 +975,41 @@ fn copy_rm_ignores_gates_studios_on_other_copies() {
     a.assert_lives();
     assert_eq!(home.gate(&["studio", "down", "a"]).0, 0);
     home.done();
+}
+
+/// For a moment macOS shows a process that starts or ends without its arguments. Counted as "may
+/// have any file open", another copy's Studio closing just then made `gate copy rm` refuse.
+#[test]
+fn a_studio_that_starts_or_ends_just_then_is_never_listed_without_its_arguments() {
+    let stop = AtomicBool::new(false);
+    let (bare, seen) = std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut fake = Command::new(fake_studio())
+                        .args(["/nowhere/gate-listed.rbxl", "--sleep-ms", "120000"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .unwrap();
+                    std::thread::sleep(Duration::from_millis(3));
+                    let _ = fake.kill();
+                    let _ = fake.wait();
+                }
+            });
+        }
+        let (start, mut bare, mut seen) = (Instant::now(), 0, 0);
+        while start.elapsed() < Duration::from_secs(2) {
+            let listed = sys::list_named(&fake_name()).unwrap_or_default();
+            bare += listed.iter().filter(|(_, args)| args.is_empty()).count();
+            seen += listed.iter().filter(|(_, args)| args.iter().any(|a| a.ends_with("gate-listed.rbxl"))).count();
+        }
+        stop.store(true, Ordering::Relaxed);
+        (bare, seen)
+    });
+    assert!(seen > 0, "the stand-ins never showed in the list");
+    assert_eq!(bare, 0, "listed without arguments, beside {seen} with them");
 }
 
 // --- Studio's lock beside the copy's file ---
