@@ -110,6 +110,12 @@ fn plugin_world_order_op_restores_mains_order() {
 }
 
 #[test]
+fn plugin_ops_keep_primary_parts_pivots_and_open_scripts() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/ops_keep.luau")).unwrap();
+    run(&body, "ops-keep");
+}
+
+#[test]
 fn plugin_moves_a_procedural_model_with_what_it_generated() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/pivot.luau")).unwrap();
     run(&body, "pivot");

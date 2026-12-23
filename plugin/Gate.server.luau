@@ -1864,22 +1864,23 @@ local function modelStampText(blob: any, fp: string): string
 	return HttpService:JSONEncode({ blob = tostring(blob), fp = fp })
 end
 
--- Why a model at `root` may not be replaced or deleted now: a script in it (or the root itself)
--- is open in an editor, whose document can hold text .Source and the serialization don't show
--- yet (design 4.6, like put/del/swap; plugin feature `modelOpen`). Doesn't yield. Only this
--- Studio's editors are seen.
-function Models.openInside(root: Instance): string?
-	local function open(s: Instance): boolean
-		if not isScript(s) then
-			return false
-		end
-		local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, s)
-		return okDoc and doc ~= nil
+-- Is `s` a script that is open in an editor? Its document can hold text .Source and the
+-- serialization don't show yet. Doesn't yield. Only this Studio's editors are seen.
+function Models.isOpen(s: Instance): boolean
+	if not isScript(s) then
+		return false
 	end
-	local found = if open(root) then root else nil
+	local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, s)
+	return okDoc and doc ~= nil
+end
+
+-- Why a model at `root` may not be replaced or deleted now: a script in it (or the root itself)
+-- is open in an editor (design 4.6, like put/del/swap; plugin feature `modelOpen`).
+function Models.openInside(root: Instance): string?
+	local found = if Models.isOpen(root) then root else nil
 	if not found then
 		for _, d in root:GetDescendants() do
-			if open(d) then
+			if Models.isOpen(d) then
 				found = d
 				break
 			end
@@ -3367,6 +3368,38 @@ end
 -- many children. Under one with more, the last child takes the freed slot.
 local ORDERED_CHILDREN = 20
 
+-- Studio clears a Model's PrimaryPart when its part leaves the model, even for a moment, and then
+-- writes the pivot the model had into it (over a person's own), which reads as a person's edit.
+-- Cleared first, it writes none: call this before `i` leaves its parent. `cleared` gets each such
+-- Model and its part, for Models.setPrimary once they are back.
+function Models.clearPrimary(i: Instance, cleared: { [Instance]: Instance })
+	local over = i.Parent
+	while over and over ~= game do
+		local model = over :: any
+		if model:IsA("Model") then
+			pcall(function()
+				local part = model.PrimaryPart
+				if part and (part == i or part:IsDescendantOf(i)) then
+					model.PrimaryPart = nil
+					cleared[model] = part
+				end
+			end)
+		end
+		over = model.Parent
+	end
+end
+
+-- (one that isn't back in its Model stays cleared: Studio would take it)
+function Models.setPrimary(cleared: { [Instance]: Instance })
+	for model, part in cleared do
+		pcall(function()
+			if part:IsDescendantOf(model) then
+				(model :: any).PrimaryPart = part
+			end
+		end)
+	end
+end
+
 -- An `order` op: `parent`'s children named in `op.expect` (by GateId, in the order they are now)
 -- put in the order of `op.children` (the same ids), in the slots those ids hold now. The rest (a
 -- person's instance without an id, what a generator made) keep their slots. Returns why not
@@ -3478,18 +3511,9 @@ local function orderChildren(parent: Instance, op: any, was: { Instance }?): (st
 			return open
 		end
 	end
-	-- a Model's PrimaryPart is cleared when its part leaves the model, even for a moment
-	local primaries = {}
-	local a: Instance? = parent
-	while a and a ~= game do
-		local here = a :: Instance
-		local ok, pp = pcall(function()
-			return (here :: any).PrimaryPart
-		end)
-		if ok and typeof(pp) == "Instance" then
-			table.insert(primaries, { here, pp })
-		end
-		a = here.Parent
+	local cleared: { [Instance]: Instance } = {}
+	for n = kept + 1, #final do
+		Models.clearPrimary(final[n], cleared)
 	end
 	-- all out before the first goes back, so that no freed slot changes the order they go back in
 	local ok, err = pcall(function()
@@ -3506,13 +3530,7 @@ local function orderChildren(parent: Instance, op: any, was: { Instance }?): (st
 			ok, err = false, errBack
 		end
 	end
-	for _, x in primaries do
-		pcall(function()
-			if x[1].PrimaryPart ~= x[2] and x[2]:IsDescendantOf(x[1]) then
-				x[1].PrimaryPart = x[2]
-			end
-		end)
-	end
+	Models.setPrimary(cleared)
 	return if ok then nil else "error: " .. cleanMessage(err)
 end
 
@@ -3553,6 +3571,8 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 	local wasOn: { [Instance]: boolean } = {}
 	local final: { [Instance]: any } = {}
 	local off: { Instance } = {}
+	local newModels: { string } = {} -- the GateIds of the models a replace made
+	local moved: { [Instance]: Instance } = {} -- a Model and the PrimaryPart a move took along
 	local function turnOff(d: Instance)
 		if wasOn[d] then
 			return
@@ -3645,10 +3665,12 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			end
 		end)
 	end
-	-- a joint turned off above reads as it was
+	-- a joint turned off above reads as it was, and so does a PrimaryPart a move took along
 	local function read(inst: Instance, prop: string): any
 		if prop == "Enabled" and wasOn[inst] then
 			return true
+		elseif prop == "PrimaryPart" and moved[inst] then
+			return moved[inst]
 		end
 		return (inst :: any)[prop]
 	end
@@ -3768,17 +3790,23 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			if not parent then
 				return "the new parent " .. tostring(op.parent) .. " isn't in " .. here .. "'s unit"
 			end
+			Models.clearPrimary(inst, moved)
 			inst.Parent = parent
 		elseif kind == "replace" then
 			local src = file[op.gid]
 			if not src then
 				return "the file has no instance " .. op.gid
 			end
+			-- (a script under it stays open: it goes straight from the old one to the new one)
+			if Models.isOpen(inst) then
+				return Models.openUnder(inst)
+			end
 			local new = src:Clone()
 			if not new then
 				return "can't clone it (not Archivable)"
 			end
 			for _, c in new:GetChildren() do
+				Models.clearPrimary(c, {})
 				c:Destroy()
 			end
 			if isJoint(new) then
@@ -3796,8 +3824,27 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 					end
 				end)
 			end
+			-- (a copy's apply has no walk: ask the models over it, the only ones it can be that of)
+			local over = new.Parent
+			while over and over ~= game do
+				local model = over :: any
+				pcall(function()
+					if model:IsA("Model") and model.PrimaryPart == inst then
+						model.PrimaryPart = new
+					end
+				end)
+				over = model.Parent
+			end
+			for model, part in moved do
+				if part == inst then
+					moved[model] = new
+				end
+			end
 			inst:Destroy()
 			live[op.gid] = new
+			if new:IsA("Model") then
+				table.insert(newModels, op.gid)
+			end
 		elseif kind == "set" then
 			-- set, attr, tags: checkOne checked the expect before any of them was written
 			local v = decodeValue(op.value, live)
@@ -3810,6 +3857,9 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 				final[inst] = v
 			else
 				(inst :: any)[op.prop] = v
+				if op.prop == "PrimaryPart" then
+					moved[inst] = nil -- main's now
+				end
 			end
 		elseif kind == "attr" then
 			inst:SetAttribute(op.name, decodeValue(op.value, live))
@@ -3848,6 +3898,10 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 						return pathOf(d) .. " (which main keeps) is still inside it, so it wasn't deleted"
 					end
 				end
+			end
+			local open = Models.openUnder(inst)
+			if open then
+				return open
 			end
 			inst:Destroy()
 			live[op.gid] = nil
@@ -3967,6 +4021,18 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 					end
 				end)
 			end
+		end
+		-- a PrimaryPart that moved is still in its model, or in it again
+		Models.setPrimary(moved)
+		-- a new model came without the file's children, so without its PrimaryPart
+		for _, g in newModels do
+			pcall(function()
+				local pp = (file[g] :: any).PrimaryPart
+				local target = if pp then live[gidOf(pp) or ""] else nil
+				if target and target:IsDescendantOf(live[g]) then
+					(live[g] :: any).PrimaryPart = target
+				end
+			end)
 		end
 	end)
 	turnOn()
