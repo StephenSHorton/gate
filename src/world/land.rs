@@ -31,7 +31,8 @@
 //!   sidecar at the stamp's commit); instances a land inserts get theirs and their **joints across the unit's
 //!   edge** (`units/<id>.joints.json`) back. References from elsewhere in the place into an
 //!   instance a land deletes refuse it; into one it replaces, the plugin points them at the new
-//!   instance.
+//!   instance. A unit whose reference or joint needs what another unit brings keeps its old stamp
+//!   when that one didn't go in, or only after it, so the next land makes it.
 //! - **A moved `ProceduralModel`** lands as a `pivot` op, only with a plugin that says it knows it
 //!   (`features` in its read answer, [`PIVOT_FEATURE`]).
 //! - **Child order:** a land puts main's child order back with `order` ops (`merge::plan_order`;
@@ -720,9 +721,13 @@ pub(crate) fn merge_refs(base: &[OutRef], ours: &[OutRef], live: &[OutRef], inse
 }
 
 fn land_refs(m: &Merge, [base, ours, live]: [&[OutRef]; 3], inserted: &HashSet<String>, replaced: &HashSet<String>, take: &dyn Fn(&str, &str) -> bool) -> (Vec<Value>, Vec<RefClash>) {
+    // (an instance an earlier land replaced came with none: one it lacks now is what that land never
+    // got to, not one a person cleared)
+    let holds = |r: &OutRef| live.iter().any(|l| l.instance == r.instance && l.property == r.property);
+    let base: Vec<OutRef> = base.iter().filter(|r| holds(r) || !m.already_replaced.contains(&r.instance)).cloned().collect();
     // The plugin deletes before pointing refs. Still detect a live re-point as a conflict,
     // but never send a clear for a holder the same plan destroys.
-    let (mut point, clashes) = merge_refs(base, ours, live, inserted, replaced, take);
+    let (mut point, clashes) = merge_refs(&base, ours, live, inserted, replaced, take);
     point.retain(|r| r.get("target").is_some() || !r["instance"].as_str().is_some_and(|g| m.deleted.contains(g)));
     (point, clashes)
 }
@@ -969,7 +974,16 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     let Some(stamp) = stamp else {
         // live against main's file: allow the same settling and attachment as land read-back
         if same_but_attached(ours, &lt) {
-            return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![], settled: lt.content_fp(), live: vec![] });
+            // (its bytes say nothing of the references and joints out of it: a paste by hand and a land
+            // that never got to them leave those empty)
+            let holds = |r: &OutRef| live.refs.as_ref().is_none_or(|l| l.iter().any(|x| x.instance == r.instance && x.property == r.property));
+            let empty: Vec<OutRef> = o.refs.iter().filter(|r| !holds(r)).cloned().collect();
+            if empty.is_empty() && o.joints.is_empty() {
+                return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![], settled: lt.content_fp(), live: vec![] });
+            }
+            let none = HashSet::new();
+            let (refs, _) = merge_refs(&[], &empty, &[], &none, &none, &|_, _| false);
+            return Ok(Decision::Merge(Box::new(Merged { m: Merge::default(), expect_fp, refs, joints: o.joints.clone(), live: BTreeSet::new(), warnings: vec![] })));
         }
         let list = texts(&changes(&ours.pruned(), &lt.pruned()));
         return Ok(Decision::Refuse {
@@ -1537,6 +1551,31 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
         }
     }
     let order = std::mem::take(&mut plan.order);
+    // units of this land that didn't go in, or only with the second job: what they bring wasn't there
+    // when the references of the others were pointed
+    let absent = |id: &String| match plan.decided.get(id) {
+        None | Some(Decision::Refuse { .. }) => true,
+        _ if retry.contains(id) => true,
+        Some(Decision::AlreadyThere { .. }) => false,
+        Some(_) => applied.get(id).is_none_or(|a| a.error.is_some() || !a.failed.is_empty()),
+    };
+    let absent: Vec<&LandUnit> = order.iter().filter(|id| absent(id)).map(|id| unit(id)).collect();
+    let from = |path: &str| absent.iter().map(|u| &u.decl).find(|u| path.strip_prefix(u.path.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
+    // the first reference or joint of unit `o` that needs such a thing and didn't get it, in words
+    let not_pointed = |o: &LandUnit, d: &Decision, a: &Applied, ours: &Tree| {
+        let (refs, joints): (Vec<OutRef>, &[Joint]) = match d {
+            Decision::Merge(mg) => (mg.refs.iter().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect(), &mg.joints),
+            _ => (o.refs.clone(), &o.joints),
+        };
+        let holder = |gid: &str| ours.by_gid().get(gid).map_or_else(|| gid.to_string(), |&i| ours.path(i));
+        let now = a.refs.as_ref()?;
+        let left = refs.iter().filter(|r| !now.contains(r)).find_map(|r| from(&r.target).map(|u| (&r.instance, &r.property, "pointed at", &r.target, u)));
+        // (that a joint wasn't made the plugin only says in words)
+        let unmade = |part: &String| a.ref_warnings.iter().any(|w| w.contains(&format!(": {part} isn't in the place, so the joint wasn't made")));
+        let parts = joints.iter().flat_map(|j| [(j, &j.part0), (j, &j.part1)]);
+        let left = left.or_else(|| parts.filter(|(_, p)| unmade(p)).find_map(|(j, p)| from(p).map(|u| (&j.parent, &j.name, "joined to", p, u))));
+        left.map(|(gid, name, what, path, u)| format!("{}.{name} couldn't be {what} {path} (unit {} wasn't in yet)", holder(gid), u.id))
+    };
     for id in &order {
         let mut v = plan.unit_json(id);
         let Some(d) = plan.decided.get(id) else {
@@ -1547,10 +1586,14 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
         let blob = o.blob.clone().unwrap_or_default();
         let stamp = |fp: String, refs: Option<Vec<OutRef>>, settled: Option<String>, live: Vec<String>| Stamp { path: o.decl.path.clone(), blob: blob.clone(), fp, sha: c.tip.to_string(), refs: refs.map(sorted), settled, live };
         let unstamped = |v: &mut Value, why: String| {
+            // (without its flag a land finds nothing to do for a unit only `--replace` named, and a merge
+            // from the old stamp would take the references a whole replace left empty for cleared)
+            let again = match d {
+                Decision::Replace { .. } => format!("Land again with --replace {id}"),
+                _ => "Land again: it merges from the old stamp, so what this land wrote reads as already there".into(),
+            };
             v["state"] = json!("unstamped");
-            v["error"] = json!(format!(
-                "gate wrote {id} into the shared place, but {why}, so it isn't stamped (its old stamp stays). Land again: it merges from the old stamp, so what this land wrote reads as already there"
-            ));
+            v["error"] = json!(format!("gate wrote {id} into the shared place, but {why}, so it isn't stamped (its old stamp stays). {again}"));
         };
         if let Decision::Merge(mg) = d {
             out.warnings.extend(mg.warnings.iter().cloned());
@@ -1670,7 +1713,17 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                         out.units.push(v);
                         continue;
                     }
+                    if let Some(why) = not_pointed(o, d, a, ot) {
+                        unstamped(&mut v, why);
+                        out.units.push(v);
+                        continue;
+                    }
                     out.stamps.insert(id.clone(), stamp(fp, a.refs.clone(), settled, live_in(&mg.live, ot, &nt)));
+                    out.units.push(v);
+                    continue;
+                }
+                if let Some(why) = not_pointed(o, d, a, ot) {
+                    unstamped(&mut v, why);
                     out.units.push(v);
                     continue;
                 }

@@ -4382,7 +4382,7 @@ local function pointRefs(root: Instance, refs: any, onlyBroken: boolean?, job: a
 		end
 		local target, why = resolveUnitPath(tostring(x.target))
 		if not target then
-			table.insert(warnings, pathOf(holder :: Instance) .. "." .. tostring(x.property) .. ": " .. tostring(x.target) .. (if why then " can't be found (" .. why .. ")" else " isn't in the place") .. ", so it stays empty")
+			table.insert(warnings, pathOf(holder :: Instance) .. "." .. tostring(x.property) .. ": " .. tostring(x.target) .. (if why then " can't be found (" .. why .. ")" else " isn't in the place") .. ", so it stays as it is")
 		else
 			local ok, err = pcall(function()
 				(holder :: any)[x.property] = target
