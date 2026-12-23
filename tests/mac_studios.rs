@@ -18,6 +18,7 @@ use gate_mac::sys;
 use gate_mac::wire::{Ask, Asked, Say, Start, WIRE};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -63,6 +64,18 @@ fn signal_id(what: &str, id: Id) {
     signal(what, id.pid as i64);
 }
 
+/// A port nobody listens on. A program that another test starts while this one opens its listener
+/// can take the listener along (macOS can't open one closed to children in a single step) and
+/// would hold the port against the serve that is to have it.
+fn free_port() -> u16 {
+    loop {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        if TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return port;
+        }
+    }
+}
+
 /// Processes to end when the test does, however it does.
 #[derive(Default)]
 struct Tidy(Vec<Id>);
@@ -86,7 +99,7 @@ impl Home {
     fn new(name: &str, route: &str) -> Home {
         let dir = temp_folder(&format!("gate-it-mac-{name}-{route}"));
         std::fs::create_dir_all(dir.join(".gate")).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         assert_ne!(port, gate::DEFAULT_PORT);
         let mut home = Home { dir, env: vec![], port };
         home.budget(json!({}));
@@ -202,7 +215,7 @@ impl Home {
 
     fn serve(&self) -> Serve {
         let s = self.spawn_serve();
-        until("gate serve answers", 20, || std::net::TcpStream::connect(("127.0.0.1", self.port)).is_ok());
+        until("gate serve answers", 20, || TcpStream::connect(("127.0.0.1", self.port)).is_ok());
         // it listens a moment before it has swept: the list waits for that
         until("gate serve runs copies", 20, || self.gate(&["copy", "list"]).1["serve"] == true);
         s
