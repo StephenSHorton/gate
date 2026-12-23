@@ -1891,6 +1891,12 @@ function Models.openInside(root: Instance): string?
 	return found:GetFullName() .. " is open in an editor in Studio; close it there, then push again"
 end
 
+-- The same for one op of a unit: what runs again (a land, push or merge) says that itself.
+function Models.openUnder(root: Instance): string?
+	local open = Models.openInside(root)
+	return if open then (string.gsub(open, ", then push again$", "")) else nil
+end
+
 -- `model` (design 4.6): the file's one root replaces what is at op.path whole, as a compare-and-
 -- swap of the old root's settled serialization (op.expect.fp), or lands where nothing is
 -- (op.expect null). Returns nil and {fp} or {warning} on success, else why.
@@ -3358,7 +3364,7 @@ local ORDERED_CHILDREN = 20
 
 -- An `order` op: `parent`'s children named in `op.expect` (by GateId, in the order they are now)
 -- put in the order of `op.children` (the same ids), in the slots those ids hold now. The rest (a
--- person's instance without an id, what a generator made) stay where they are. Returns why not
+-- person's instance without an id, what a generator made) keep their slots. Returns why not
 -- (nothing moves then), else nil and, when it left the order as it is on purpose, why (the op
 -- counts as done). gate plans it three-way (src/world/merge.rs plan_order), so it never undoes a
 -- person's reorder: anything else that moved the children since fails it. `was`: the children
@@ -3418,6 +3424,17 @@ local function orderChildren(parent: Instance, op: any, was: { Instance }?): (st
 	if table.concat(now, "\0") ~= table.concat(expect, "\0") then
 		return "its children were added, taken away or reordered meanwhile"
 	end
+	-- main's order may already stand: under many children a replaced one took the old one's slot
+	local stands = {}
+	for _, c in real do
+		local g = gidOf(c)
+		if g and named[g] then
+			table.insert(stands, g)
+		end
+	end
+	if table.concat(stands, "\0") == table.concat(want, "\0") then
+		return nil
+	end
 	local final, k = {}, 0
 	for _, c in kids do
 		local g = gidOf(c)
@@ -3430,15 +3447,13 @@ local function orderChildren(parent: Instance, op: any, was: { Instance }?): (st
 	end
 	-- A re-parent puts a child last, so the children that stay are the longest start of `final`
 	-- already in that order; the rest go out and back in, in order. With more than ORDERED_CHILDREN
-	-- only a start already in its slots can stay: a child that leaves from between them would
-	-- have the last one take its slot.
+	-- only those already in their slots can stay, and the last one after them: it is the one that
+	-- takes a freed slot, and every freed slot is behind theirs.
 	local many = #parent:GetChildren() > ORDERED_CHILDREN
 	local kept = 0
-	for _, c in real do
-		if final[kept + 1] == c then
+	for n, c in real do
+		if final[kept + 1] == c and (not many or n == kept + 1 or n == #real) then
 			kept += 1
-		elseif many then
-			break
 		end
 	end
 	if kept == #final then
@@ -3449,6 +3464,13 @@ local function orderChildren(parent: Instance, op: any, was: { Instance }?): (st
 	for n = kept + 1, #final do
 		if weldedLoose(final[n]) then
 			return nil, "welded unanchored parts; child order left as is"
+		end
+	end
+	-- Studio closes the editor of a script that leaves the place, even for a moment
+	for n = kept + 1, #final do
+		local open = Models.openUnder(final[n])
+		if open then
+			return open
 		end
 	end
 	-- a Model's PrimaryPart is cleared when its part leaves the model, even for a moment
@@ -3470,12 +3492,12 @@ local function orderChildren(parent: Instance, op: any, was: { Instance }?): (st
 			final[n].Parent = nil
 		end
 	end)
-	-- every one goes back, whatever happened to another
+	-- every one goes back, whatever happened to another; one that can't is what the reason names
 	for n = kept + 1, #final do
 		local okBack, errBack = pcall(function()
 			final[n].Parent = parent
 		end)
-		if ok and not okBack then
+		if not okBack then
 			ok, err = false, errBack
 		end
 	end

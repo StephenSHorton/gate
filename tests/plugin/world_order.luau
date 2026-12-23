@@ -166,6 +166,59 @@ do
 	r = applyWorldOps(moved, { order("moved", ids({ "k1" }, { "k1" }), ids({}, {})) }, nil, true, nil)
 	check(r[1].ok == false and names(moved) == left, "many children: another order before the first op fails without writing (" .. tostring(r[1].reason) .. ")")
 
+	-- a lone replace: Studio put the new one in the old one's slot, so main's order stands already.
+	-- Nothing else moves, whatever a person's part behind it holds.
+	local went = {}
+	local function look(i, to)
+		if to == nil then
+			table.insert(went, i.Name)
+		end
+	end
+	local calm = big("calm", "P")
+	local calmMain = calm:Clone()
+	calmMain:FindFirstChild("K5"):SetAttribute("Kind", "new")
+	local person = calm:FindFirstChild("P")
+	make("WeldConstraint", "Weld", person, { Part0 = person, Part1 = make("Part", "Loose", person) })
+	ON_PARENT = look
+	r = applyWorldOps(calm, { { op = "replace", gid = "k5", class = "Part" }, order("calm", ids({}, {}), ids({ "k5" }, { "k5" })) }, calmMain, true, nil)
+	check(r[2].ok == true and r[2].skipped == nil, "many children: main's order after a lone replace stands already (" .. tostring(r[2].reason or r[2].skipped) .. ")")
+	check(names(calm) == upper(ids({}, { "p" })) and table.concat(went, ",") == "K5", "many children: and only the replaced one went (" .. table.concat(went, ",") .. ")")
+
+	-- the last one first: it stays (nothing can take its slot), so its loose weld stops nothing
+	local tail = big("tail")
+	local k24 = tail:FindFirstChild("K24")
+	make("WeldConstraint", "Weld", k24, { Part0 = k24, Part1 = make("Part", "Loose", k24) })
+	went = {}
+	r = applyWorldOps(tail, { order("tail", table.move(ids({ "k24" }, {}), 1, 23, 2, { "k24" }), ids({}, {})) }, nil, true, nil)
+	check(r[1].ok == true and r[1].skipped == nil and names(tail) == "K24," .. upper(ids({ "k24" }, {})), "many children: the last one first (" .. tostring(r[1].skipped) .. ", " .. names(tail) .. ")")
+	check(#went == 23 and not table.find(went, "K24"), "many children: the last one never left (" .. #went .. " did)")
+	ON_PARENT = nil
+
+	-- Studio closes the editor of a script that leaves the place: nothing moves while one is open
+	local desk = big("desk")
+	local door = make("Script", "Door", desk:FindFirstChild("K7"))
+	OPEN_DOCS[door] = {}
+	local first = { order("desk", ids({ "k1" }, { "k1" }), ids({}, {})) }
+	r = applyWorldOps(desk, first, nil, true, nil)
+	check(r[1].ok == false and r[1].reason == "Workspace.desk.K7.Door is open in an editor in Studio; close it there", "order: an open script holds it back (" .. tostring(r[1].reason) .. ")")
+	check(names(desk) == upper(ids({}, {})), "order: and nothing moved")
+	r = applyWorldOps(desk, { order("desk", ids({ "k23", "k24" }, { "k24", "k23" }), ids({}, {})) }, nil, true, nil)
+	check(r[1].ok == true and names(desk) == upper(ids({ "k23", "k24" }, { "k24", "k23" })), "order: one open in a child that stays doesn't (" .. tostring(r[1].reason) .. ")")
+	OPEN_DOCS[door] = nil
+
+	-- one that can't leave and another that can't come back: the reason names the one left outside
+	local two = big("two")
+	ON_PARENT = function(i, to)
+		if to == nil and i.Name == "K5" then
+			error("K5 is locked", 0)
+		elseif to ~= nil and i.Name == "K3" then
+			error("K3 can't go there", 0)
+		end
+	end
+	r = applyWorldOps(two, { order("two", ids({ "k1" }, { "k1" }), ids({}, {})) }, nil, true, nil)
+	ON_PARENT = nil
+	check(r[1].ok == false and string.find(tostring(r[1].reason), "K3 can't go there", 1, true) ~= nil and #two:GetChildren() == 23, "order: a child left outside is the one named (" .. tostring(r[1].reason) .. ")")
+
 	-- what a ProceduralModel generated is never moved
 	local shelf = make("ProceduralModel", "Shelf", WS, nil, { GateId = "shelf" })
 	local gen = make("GeneratedFolder", "Generated", shelf)
