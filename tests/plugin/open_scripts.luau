@@ -299,6 +299,30 @@ do
 		roadUnit:Destroy()
 	end
 
+	-- the same when what holds it goes: main makes Shed anew, and the delete names only the old Shed
+	do
+		local yard, yardUnit, opener = job("Yard", function(u, main)
+			local shed = make("Folder", "Shed", u, nil, { GateId = if main then "new-shed" else "old-shed" })
+			make("Part", "Post", shed, nil, { GateId = if main then "new" else "old" })
+			return make("Script", "Opener", u, { Source = if main then "new" else "old" }, { GateId = "opener" })
+		end, {
+			{ op = "insert", gid = "new-shed", parent = "root", class = "Folder" },
+			{ op = "replace", gid = "opener", class = "Script" },
+			{ op = "delete", gid = "old-shed", class = "Folder", name = "Shed", parent = "root" },
+		})
+		local road, roadUnit, link = job("Road", function(u)
+			return make("ObjectValue", "Link", u, nil, { GateId = "link" })
+		end, {}, { { instance = "link", property = "Value", target = "Workspace.Yard.Shed.Post", check = true } })
+		OPEN_DOCS[opener] = {}
+		local r = runWorld("s", 1, { kind = "apply", shared = true, units = { road, yard } })
+		check(r[1].error == "Workspace.Yard.Shed.Post comes with unit Yard, which waits: " .. tostring(r[2].error) and link.Value == nil, "its folder made anew: what points into it waits too (" .. said(r[1]) .. ")")
+		OPEN_DOCS[opener] = nil
+		r = runWorld("s", 2, { kind = "apply", shared = true, units = { road, yard } })
+		check(r[1].error == nil and link.Value ~= nil and gidOf(link.Value) == "new", "its folder made anew: closed, it points into the new one (" .. said(r[1]) .. "; " .. said(r[2]) .. ")")
+		yardUnit:Destroy()
+		roadUnit:Destroy()
+	end
+
 	-- a new unit that waits brings its own root too: Road points at Barn, whose Key points at the Post
 	-- that Yard is to get
 	do
