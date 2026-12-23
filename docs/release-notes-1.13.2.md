@@ -25,6 +25,10 @@ Now Gate writes nothing of a unit while a script that `main` changed or deleted 
 
 All other changes go in around open scripts, and their editors stay open. Only a unit that is replaced whole waits while any script in it is open: with `--replace`, `gate copy refresh --paths`, or a push into a copy that needs it.
 
+## On a Mac, another copy's Studio no longer gets in the way
+
+`gate copy rm`, `gate copy refresh` and `gate studio up` could refuse because a Studio had the copy's file open, although none had. That happened when another copy's Studio was starting or closing at just that moment, and running the command again helped. Now Gate looks at such a Studio again, for up to 0.2 seconds, before it decides.
+
 ## Upgrade
 
 Update every computer that works on the place, and the plugin in the Studio that has the shared place open, before the next land:
@@ -53,6 +57,9 @@ Coming from a version before 1.13.1, read the [1.13.1 notes](https://github.com/
 - A second unit pointed at a part that the unit with the open script was to get. Both waited. After closing the script, the next land did both, and the reference and the weld were right. The same went for parts and a folder that `main` had made anew under their old names: the references and the weld ended at the new ones.
 - A unit that pointed at something outside itself wasn't removed, and the reason named the property. Without that reference it was removed, and nothing else was.
 
-**Automated tests.** The full test suite ran on Windows. On a Mac, the tests of the plugin, of world units and the ones that start Studios ran.
+**Automated tests** use a stand-in for Studio. The full suite ran on Windows. On a Mac, the tests of the plugin, of world units, and of starting and stopping Studios ran.
 
-**Not checked:** a land into a real shared Team Create place with this version, and what other people in that session see while Gate puts children back in order.
+**Not checked:**
+
+- A land into a real shared Team Create place with this version, and what other people in that session see while Gate puts children back in order.
+- This version's plugin in a real Studio on a Mac. Only the search for references was tried there. In the 14 units with the most references it found the same ones as before.
