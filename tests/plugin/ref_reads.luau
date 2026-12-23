@@ -1,7 +1,7 @@
--- Runs after the plugin (see prelude.luau): a look at a unit, and the end of an apply, ask an
--- instance only for the reference properties its class has (RefWalk.propsOf). Asking for one it
--- lacks errors, and a failed read is slow (0.6 ms on a Mac): asked of each of a gym's 100,000
--- instances they froze a copy's Studio for minutes. Every check prints ok/FAIL.
+-- Runs after the plugin (see prelude.luau): a look at a unit, the end of an apply and a reorder
+-- ask an instance only for the reference properties its class has (RefWalk.propsOf). Asking for
+-- one it lacks errors, and a failed read is slow (0.6 ms on a Mac): asked of each of a gym's
+-- 100,000 instances they froze a copy's Studio for minutes. Every check prints ok/FAIL.
 
 do
 	local WS = game:GetService("Workspace")
@@ -114,6 +114,25 @@ do
 	check(filesHub ~= nil and filesHub ~= hub and now.Value == hub, "apply: it points at the place's Hub, not at the file's")
 	check(unit:FindFirstChild("Near").Value == hub and unit:FindFirstChild("Far").Value == post, "apply: the other references stay")
 	check(most > 0 and most <= LIMIT, "apply: asked once for a class (" .. what .. " " .. most .. ")")
+
+	-- a reorder looks at every joint of what it moves (weldedLoose), and a joint has two of the four
+	local rack = make("WorldModel", "Rack", WS, nil, { GateId = "rack" })
+	local parts = {}
+	for _, n in { "B", "C", "A" } do
+		parts[n] = make("Part", n, rack, { Anchored = true }, { GateId = string.lower(n) })
+	end
+	for n = 1, 60 do
+		make("WeldConstraint", "W" .. n, parts.B, { Part0 = parts.B, Part1 = parts.C })
+	end
+	most, what = mostFailed(function()
+		r = applyWorldOps(rack, { { op = "order", gid = "rack", children = { "a", "b", "c" }, expect = { "b", "c", "a" } } }, nil, true, nil)
+	end)
+	local order = {}
+	for _, c in rack:GetChildren() do
+		table.insert(order, c.Name)
+	end
+	check(r[1].ok == true and r[1].skipped == nil and table.concat(order, ",") == "A,B,C", "order: anchored welded parts in main's order (" .. table.concat(order, ",") .. ")")
+	check(most > 0 and most <= LIMIT, "order: asked once for a class, not for each joint (" .. what .. " " .. most .. ")")
 end
 
 if FAILS > 0 then
