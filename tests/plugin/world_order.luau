@@ -73,6 +73,99 @@ do
 	check(yard.PrimaryPart == b, "land: the PrimaryPart is kept")
 	ON_PARENT = nil
 
+	-- Under a parent with more than 20 children Studio puts the last child in the slot of one that
+	-- leaves. The plan counts as if the order stayed; the result has to be main's order all the same.
+	local function big(name, extra)
+		local m = make("Model", name, WS, nil, { GateId = name })
+		for n = 1, 24 do
+			make("Part", "K" .. n, m, { Anchored = true }, { GateId = "k" .. n })
+		end
+		if extra then
+			make("Part", extra, m, { Anchored = true })
+		end
+		return m
+	end
+	-- the ids k1..k24 without those in `out`, then `last`
+	local function ids(out, last)
+		local list = {}
+		for n = 1, 24 do
+			if not table.find(out, "k" .. n) then
+				table.insert(list, "k" .. n)
+			end
+		end
+		return table.move(last, 1, #last, #list + 1, list)
+	end
+	local function upper(list)
+		return string.upper(table.concat(list, ","))
+	end
+	local rack = big("rack")
+	rack:FindFirstChild("K3").Parent = nil
+	check(rack:GetChildren()[3].Name == "K24", "set-up: the last child takes a freed slot, as in Studio")
+
+	-- the first goes last: K24 may not end up in front
+	local queue = big("queue")
+	r = applyWorldOps(queue, { order("queue", ids({ "k1" }, { "k1" }), ids({}, {})) }, nil, true, nil)
+	check(r[1].ok == true and names(queue) == upper(ids({ "k1" }, { "k1" })), "many children: the first one last (" .. names(queue) .. ")")
+
+	-- a land that replaces K5, adds X after K2 and deletes K9: main's order, P (a person's) last
+	local wall = big("wall", "P")
+	local main = wall:Clone()
+	main:FindFirstChild("K9"):Destroy()
+	main:FindFirstChild("K5"):SetAttribute("Kind", "new")
+	make("Part", "X", main, { Anchored = true }, { GateId = "x" })
+	local wanted = ids({ "k9" }, {})
+	table.insert(wanted, 3, "x")
+	local ops = {
+		{ op = "insert", gid = "x", parent = "wall", class = "Part", name = "X" },
+		{ op = "replace", gid = "k5", class = "Part" },
+		{ op = "delete", gid = "k9", class = "Part", name = "K9", parent = "wall" },
+		order("wall", wanted, ids({ "k5", "k9" }, { "x", "k5" })),
+	}
+	r = applyWorldOps(wall, ops, main, true, nil)
+	for i = 1, 4 do
+		check(r[i].ok == true, "many children: " .. ops[i].op .. " applied (" .. tostring(r[i].reason) .. ")")
+	end
+	-- (P was the 23rd of those that stayed, and keeps that slot)
+	local shown = table.clone(wanted)
+	table.insert(shown, 23, "p")
+	check(names(wall) == upper(shown), "many children: main's order after a replace, an insert and a delete (" .. names(wall) .. ")")
+	check(wall:FindFirstChild("K5"):GetAttribute("Kind") == "new", "many children: the replaced one is main's")
+
+	-- 22 children, fewer than 20 once three are deleted: some moved, some not
+	local few = big("few")
+	few:FindFirstChild("K23"):Destroy()
+	few:FindFirstChild("K24"):Destroy()
+	local rest = ids({ "k1", "k2", "k3", "k22", "k23", "k24" }, {})
+	local fewWanted = table.move(rest, 1, #rest, 2, { "k22" })
+	local fewOps = { order("few", fewWanted, ids({ "k1", "k2", "k3", "k22", "k23", "k24" }, { "k22" })) }
+	for n = 1, 3 do
+		table.insert(fewOps, n, { op = "delete", gid = "k" .. n, class = "Part", name = "K" .. n, parent = "few" })
+	end
+	r = applyWorldOps(few, fewOps, nil, true, nil)
+	check(r[4].ok == true and names(few) == upper(fewWanted), "many children: main's order when the deletes leave fewer than 20 (" .. names(few) .. ", " .. tostring(r[4].reason) .. ")")
+
+	-- one that can't be taken out: said, and none of the others is lost
+	local stuck = big("stuck")
+	ON_PARENT = function(i, to)
+		if to == nil and i.Name == "K9" then
+			error("K9 is locked", 0)
+		end
+	end
+	r = applyWorldOps(stuck, { order("stuck", ids({ "k1" }, { "k1" }), ids({}, {})) }, nil, true, nil)
+	ON_PARENT = nil
+	check(r[1].ok == false and string.find(tostring(r[1].reason), "K9 is locked", 1, true) ~= nil, "many children: a child that can't leave is said (" .. tostring(r[1].reason) .. ")")
+	check(#stuck:GetChildren() == 24, "many children: and every child is still there (" .. #stuck:GetChildren() .. ")")
+
+	-- someone reordered them since the plan's read: still told from what Studio itself moved
+	local moved = big("moved")
+	moved:FindFirstChild("K24").Parent = nil
+	moved:FindFirstChild("K2").Parent = nil
+	make("Part", "K24", moved, { Anchored = true }, { GateId = "k24" })
+	make("Part", "K2", moved, { Anchored = true }, { GateId = "k2" })
+	local left = names(moved)
+	r = applyWorldOps(moved, { order("moved", ids({ "k1" }, { "k1" }), ids({}, {})) }, nil, true, nil)
+	check(r[1].ok == false and names(moved) == left, "many children: another order before the first op fails without writing (" .. tostring(r[1].reason) .. ")")
+
 	-- what a ProceduralModel generated is never moved
 	local shelf = make("ProceduralModel", "Shelf", WS, nil, { GateId = "shelf" })
 	local gen = make("GeneratedFolder", "Generated", shelf)

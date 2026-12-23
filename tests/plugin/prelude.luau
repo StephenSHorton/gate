@@ -261,7 +261,11 @@ local function setParent(i, p)
 	end
 	if old then
 		local idx = table.find(old._children, i)
-		if idx then
+		if idx and #old._children > 20 then
+			-- as Studio does: of more than 20 children, the last takes the freed slot
+			old._children[idx] = old._children[#old._children]
+			table.remove(old._children)
+		elseif idx then
 			table.remove(old._children, idx)
 		end
 	end
