@@ -260,7 +260,7 @@ The order at serve start stays adopt, reset, sweep, remove stale tests (main.rs 
 3. A Studio with no record whose command line names no place at all (opened from Finder): in use, as today, since it may hold it.
 4. Otherwise, gate's own Studios on other copies included: not in use.
 
-A process list that can't be read means in use. It reads arguments with `KERN_PROCARGS2` instead of running `ps` twice, and records are files, so it works in the CLI with no serve.
+A process list that can't be read means in use, and so does a Studio whose arguments can't. Any that starts or ends shows none for a moment, another copy's too, so `sys::list_named` asks again (0.2 s at most) and leaves out one that has ended. It reads arguments with `KERN_PROCARGS2` instead of running `ps` twice, and records are files, so it works in the CLI with no serve.
 
 **The lock file.** `remove` looks at processes only when `<file>.lock` exists, and `up` refuses whenever it exists (copies.rs:388, studios.rs:645 [R]). Whether Mac Studio makes that file is unknown (M5). Separately, a lock left by a crash makes `up` refuse wrongly, **on Windows too** [I, from the code]: only `stop`, `remove` and the test cleanup delete it. On macOS see section 18. On Windows gate now checks the lock's own pid (section 8a).
 
