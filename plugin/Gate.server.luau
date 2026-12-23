@@ -4979,8 +4979,8 @@ end
 
 -- The units of an apply job that wait (index -> why), looked at before any is written: one that
 -- would close an open script's editor (worldUnit looks again right before it writes), and one with
--- a reference or joint to what such a unit brings. Written now, that would point at nothing and
--- still count as landed or pushed, so nothing would point it later.
+-- a reference or joint to what such a unit brings. Written now, that would point at nothing, or
+-- at what is about to go, and still count as landed or pushed, so nothing would point it later.
 function Models.held(units: { any }): { [number]: string }
 	local held: { [number]: string } = {}
 	for k, u in units do
@@ -4990,6 +4990,35 @@ function Models.held(units: { any }): { [number]: string }
 		elseif root and type(u.ops) == "table" and #u.ops > 0 then
 			held[k] = Models.openFor(byGid(root), u.ops) :: any
 		end
+	end
+	-- Whether the waiting unit `k` brings what stands at `name`, a path in it: nothing does now, or
+	-- what does goes (its ops delete, move, rename or replace it, or what holds it; a replace takes
+	-- main's name along).
+	local goes: { [number]: { [Instance]: boolean } } = {}
+	local function brings(k: number, name: string): boolean
+		local at: Instance? = resolveUnitPath(name)
+		if not at then
+			return true
+		end
+		if not goes[k] then
+			goes[k] = {}
+			local ops = if type(units[k].ops) == "table" then units[k].ops else {}
+			local root = if #ops > 0 then findUnit(units[k], false) else nil
+			local live = if root then byGid(root) else {}
+			for _, op in ops do
+				local takes = op.op == "delete" or op.op == "move" or op.op == "replace"
+				if live[op.gid] and (takes or (op.op == "set" and op.prop == "Name")) then
+					goes[k][live[op.gid]] = true
+				end
+			end
+		end
+		while at do
+			if goes[k][at] then
+				return true
+			end
+			at = at.Parent
+		end
+		return false
 	end
 	local function needs(u: any): string?
 		local names: { string } = {}
@@ -5003,7 +5032,8 @@ function Models.held(units: { any }): { [number]: string }
 		for from, why in held do
 			local top = tostring(units[from].path) .. "."
 			for _, name in names do
-				if string.sub(name, 1, #top) == top and not resolveUnitPath(name) then
+				-- (its root too: a new unit brings that)
+				if string.sub(name .. ".", 1, #top) == top and brings(from, name) then
 					return name .. " comes with unit " .. tostring(units[from].id) .. ", which waits: " .. why
 				end
 			end
