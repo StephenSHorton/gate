@@ -3309,18 +3309,23 @@ local function holdsLoosePart(j: Instance): boolean
 	if okE and enabled == false then
 		return false
 	end
-	for prop in JOINT_REFS do
-		local ok, v = pcall(function()
-			return (j :: any)[prop]
-		end)
-		if ok and typeof(v) == "Instance" then
-			local p = if v:IsA("Attachment") then v.Parent else v
-			if p and p:IsA("BasePart") then
-				local okA, anchored = pcall(function()
-					return (p :: any).Anchored
-				end)
-				if not okA or anchored ~= true then
-					return true
+	-- (only what its class has: a joint has two of the four)
+	local okP, props = pcall(RefWalk.propsOf, j)
+	if not okP then
+		return true
+	end
+	for _, prop in props do
+		if JOINT_REFS[prop] then
+			local ok, v = pcall(RefWalk.read, j, prop)
+			if ok and typeof(v) == "Instance" then
+				local p = if v:IsA("Attachment") then v.Parent else v
+				if p and p:IsA("BasePart") then
+					local okA, anchored = pcall(function()
+						return (p :: any).Anchored
+					end)
+					if not okA or anchored ~= true then
+						return true
+					end
 				end
 			end
 		end
