@@ -10,7 +10,7 @@ Gate now asks each instance only for the properties its class has. The same sear
 
 Four things could be off after a land, without anybody having touched the unit:
 
-- **Child order.** With more than 20 children directly under one parent, a land could end with "its children were added, taken away or reordered meanwhile". The next one then reported success with the children in a wrong order.
+- **Child order.** With more than 20 children directly under one parent, a land could end with "its children were added, taken away or reordered meanwhile". The next one then reported success with the children in a wrong order. One case stays as it was: when a land only deletes a child from such a parent, or only moves one out, the last child takes its place in the order, and later lands leave it there.
 - **Main parts.** A model that Gate had to replace ended up without a `PrimaryPart`. In a copy, so did a model whose `PrimaryPart` was replaced.
 - **Pivots.** When Gate replaced, moved or deleted a model's `PrimaryPart`, or put it back in order, Studio could write a pivot into the model. The next land took it for somebody's edit and refused.
 - **Scripts in a unit.** Studio gives a script a new `ScriptGuid` whenever it is put in a place. So after a land had put a script in, the next one refused to change or delete it: "changed since (... ScriptGuid ...)".
@@ -21,7 +21,7 @@ What an earlier version left behind stays as it is, except for the scripts: Gate
 
 Before, a land could close a script that somebody had open in an editor: when it replaced or deleted the script, or put the model around it back in order. Anything typed there that wasn't in the script yet was gone.
 
-Now Gate writes nothing of a unit while a script that `main` changed or deleted is open in that Studio. It names the script, and the code and the other units go in. Close the script and land again. A unit with a reference or weld to something new in the waiting unit waits with it. Landed alone, it would have lost that reference for good.
+Now Gate writes nothing of a unit while a script that `main` changed or deleted is open in that Studio. It names the script, and the code and the other units go in. Close the script and land again. A unit with a reference or weld to something the waiting unit brings, moves, renames or replaces waits with it. Landed alone, that reference would have stayed empty or pointed at the old piece.
 
 All other changes go in around open scripts, and their editors stay open. Only a unit that is replaced whole waits while any script in it is open: with `--replace`, `gate copy refresh --paths`, or a push into a copy that needs it.
 
@@ -50,7 +50,7 @@ Coming from a version before 1.13.1, read the [1.13.1 notes](https://github.com/
 - The copy then stood in for a shared place. A model with 21 children landed with one child replaced, five added and one reference changed, and then landed back. Both times every instance, every reference and the order were exactly the version in Git. The 1.13.1 plugin failed at the same land.
 - A unit with nested models, welds and a script landed four times, back and forth between two versions that differ in 20 and 30 steps. Each time every instance, its place in the order, its welds and its main part were exactly the version in Git.
 - With that script open, a land that changed it and one that deleted it wrote nothing of the unit and said so. The land after closing it did all of it. A land that only changed the order went in, and the editor stayed open.
-- A second unit pointed at a part that the unit with the open script was to get. Both waited. After closing the script, the next land did both, and the reference and the weld were right.
+- A second unit pointed at a part that the unit with the open script was to get. Both waited. After closing the script, the next land did both, and the reference and the weld were right. The same went for parts and a folder that `main` had made anew under their old names: the references and the weld ended at the new ones.
 - A unit that pointed at something outside itself wasn't removed, and the reason named the property. Without that reference it was removed, and nothing else was.
 
 **Automated tests.** The full test suite ran on Windows. On a Mac, the tests of the plugin, of world units and the ones that start Studios ran.
