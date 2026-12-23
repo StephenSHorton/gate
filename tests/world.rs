@@ -5311,6 +5311,24 @@ fn a_unit_brought_back_before_the_one_it_needs_is_finished_later() {
     assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
 }
 
+/// `--replace` finishes a unit that lacks only a weld, though its content is main's already.
+#[test]
+fn a_replace_brings_the_weld_a_land_left_out() {
+    let home = temp_home("land-replace-weld");
+    let (repo, r, copy, shared, attrs, _pa, _ps) = shelf_and_board(&home);
+    let next = board_needs(&r, &repo, &copy, 0, |p, to| {
+        let plank = p.at("Workspace.Board.Plank");
+        p.dom.insert(plank, InstanceBuilder::new("Weld").with_name("Weld").with_property("Part0", plank).with_property("Part1", to));
+    });
+    let board = land_without_shelf(&r, &repo, &shared, &[]);
+    let lacks = json!([format!("Board.Plank.Weld couldn't be joined to {next} (unit shelf wasn't in yet)")]);
+    assert_eq!((&board["state"], &board["left"]), (&json!("unfinished"), &lacks), "{board}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "board"]);
+    assert_eq!((code, unit_state(&v, "board")["state"].as_str()), (0, Some("replaced")), "{v}");
+    assert_eq!(names(&shared, "Workspace.Board.Plank.Weld", "Part1"), Some(next), "{v}");
+    assert!(record(&attrs)["world"]["units"]["board"]["left"].is_null());
+}
+
 /// What the reference named until now goes by another name in the same land: the next land merges
 /// from what the place holds, which main never had there.
 #[test]
