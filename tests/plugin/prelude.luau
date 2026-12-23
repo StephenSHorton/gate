@@ -751,7 +751,8 @@ do
 		rawset(self, "_entries", entriesOf(list))
 	end
 
-	-- gate serve's world/blob: GET answers BLOBS[unit]; POST collects parts into UPLOADS[unit]
+	-- gate serve's world/blob: GET answers BLOBS[unit] (ON_FILE(unit), from the test: what happens
+	-- in the place while the file is on its way); POST collects parts into UPLOADS[unit]
 	-- and answers UPLOAD_ANSWER(unit, text) (default {"ok":true}, with an fp for a ~written
 	-- upload), or 500 for a unit in UPLOAD_FAIL. A scripts post is kept in POSTS (decoded).
 	-- Anything else has no network, as before.
@@ -774,6 +775,9 @@ do
 		end
 		if route == "world/blob" and req.Method == "GET" then
 			local text = BLOBS[q.unit]
+			if ON_FILE then
+				ON_FILE(q.unit)
+			end
 			if text == nil then
 				return { Success = false, StatusCode = 404, Body = "no file for unit " .. tostring(q.unit) }
 			end
@@ -807,7 +811,7 @@ do
 end
 BLOBS, UPLOADS, UPLOAD_FAIL, POSTS, OUTBOX = {}, {}, {}, {}, {}
 SCRIPTS_ANSWER, SCRIPTS_FAIL = nil, false
-ON_PARENT = nil
+ON_PARENT, ON_FILE = nil, nil
 UPLOAD_ANSWER = nil
 WORLD_IDS = nil
 GENERATOR_DECLARES = nil

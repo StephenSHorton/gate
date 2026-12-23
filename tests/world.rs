@@ -1661,6 +1661,10 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
                     return json!({"unit": id, "error": "changed since gate read it"});
                 }
             }
+            // nor while a script in it is open in an editor
+            if let Some(why) = p.open_inside(old).filter(|_| !p.no_open_scripts) {
+                return json!({"unit": id, "error": why.replace(", then push again", "")});
+            }
             let parent = p.dom.get_by_ref(old).unwrap().parent();
             p.dom.destroy(old);
             parent
@@ -4622,7 +4626,13 @@ fn a_unit_waits_whole_while_a_script_the_land_would_close_is_open() {
     let u = unit_state(&v, "shelf");
     assert_eq!((code, u["state"].as_str()), (2, Some("notApplied")), "{v}");
     let why = u["error"].as_str().unwrap();
-    assert!(why.contains("Workspace.Shelf.Opener is open in an editor in Studio; close it there") && why.contains("nothing of shelf was written; land again"), "{why}");
+    assert!(why.contains("Workspace.Shelf.Opener is open in an editor in Studio; close it there") && why.contains("nothing of shelf was written; land again)"), "{why}");
+    assert!(now() == before, "neither the unit nor its stamp changed");
+    // main's file whole over the unit: it waits too, and says the flag it needs again
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
+    let u = unit_state(&v, "shelf");
+    assert_eq!((code, u["state"].as_str()), (2, Some("notApplied")), "{v}");
+    assert!(u["error"].as_str().unwrap().contains("nothing of shelf was written; land again with --replace shelf)"), "{v}");
     assert!(now() == before, "neither the unit nor its stamp changed");
     // an older plugin doesn't look, open or not: no op that could close an editor is sent to it
     shared.lock().unwrap().no_open_scripts = true;
@@ -4642,6 +4652,43 @@ fn a_unit_waits_whole_while_a_script_the_land_would_close_is_open() {
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
     assert_eq!(prop_at(&shared, "Workspace.Shelf.Opener", "Source"), Some(source("print(2)")));
     assert_eq!(prop_at(&shared, "Workspace.Shelf.Sign", "Anchored"), Some(Variant::Bool(false)));
+}
+
+/// The whole-unit pass that puts the sibling order right waits for any open script, with the ops
+/// in already: the unit isn't replaced then, and the push says so.
+#[test]
+fn a_push_whose_whole_unit_pass_waits_doesnt_say_it_replaced_the_unit() {
+    let home = temp_home("push-second-pass-open");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    {
+        let mut p = copy.lock().unwrap();
+        let shelf = p.at("Workspace.Shelf");
+        p.dom.insert(shelf, InstanceBuilder::new("Script").with_name("Opener"));
+        for (n, name) in ["A", "B"].into_iter().enumerate() {
+            p.dom.insert(shelf, part(name, [n as f32, 8.0, 0.0], [10, 20, 30]));
+        }
+    }
+    pull_and_commit(&r, &repo, "a script and parts");
+    let mains = copy.lock().unwrap().unit_bytes("shelf");
+    // only a replace puts A's class right, and a replace puts it last
+    {
+        let mut p = copy.lock().unwrap();
+        let a = p.at("Workspace.Shelf.A");
+        p.dom.get_by_ref_mut(a).unwrap().class = ustr("WedgePart");
+        p.open.insert("Workspace.Shelf.Opener".into());
+    }
+    let push = || {
+        let (code, v, _) = cli(&r, &repo, &["world", "push", "--force"]);
+        let u = units(&v)[0].clone();
+        (code, u["state"].as_str().unwrap().to_string(), u["applied"].as_u64().unwrap(), u["replacedWhole"] == true, v)
+    };
+    let (code, state, applied, whole, v) = push();
+    assert_eq!((code, state.as_str(), applied, whole), (1, "failed", 1, false), "{v}");
+    assert!(units(&v)[0]["error"].as_str().unwrap().contains("Workspace.Shelf.Opener is open in an editor in Studio; close it there"), "{v}");
+    copy.lock().unwrap().open.clear();
+    let (code, state, _, whole, v) = push();
+    assert_eq!((code, state.as_str(), whole), (0, "pushed", true), "{v}");
+    assert_eq!(copy.lock().unwrap().unit_bytes("shelf"), mains);
 }
 
 #[test]

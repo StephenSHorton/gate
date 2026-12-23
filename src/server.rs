@@ -353,9 +353,11 @@
 //! - An `apply` writes nothing of a unit while that would close a script's editor in that Studio:
 //!   ops while a script they replace, or one in what they delete (but for what a `move` takes out
 //!   first), is open; a unit replaced `whole` (`refresh` too) while any in it is. Its `error` then
-//!   says `<path> is open in an editor in Studio; close it there`, and `written` stays unset. A
-//!   plugin that looks says `features: [.., "openScripts"]` in its shared results; for an older
-//!   one a land refuses a merge with such an op. (No protocol bump.)
+//!   says `<path> is open in an editor in Studio; close it there`, and `written` stays unset. Nor
+//!   does it write a unit with a reference or joint to what only such a unit of the job brings
+//!   (`<path> comes with unit <id>, which waits: ..`). A plugin that looks says
+//!   `features: [.., "openScripts"]` in its shared results; for an older one a land refuses a
+//!   merge with such an op, or with an `order` over a script. (No protocol bump.)
 //! - `joints: [{class, name, parent, part0, part1, c0, c1, enabled}]` (on `insertUnit`, `whole`
 //!   and `merge`): `Weld`/`Motor6D` joints to a part outside the unit, which serialization drops
 //!   whole; the plugin makes each again when its parent lacks one of that name and class

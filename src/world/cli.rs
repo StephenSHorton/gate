@@ -1377,7 +1377,7 @@ fn push_units(ctx: &Ctx, world: &World, picked: &[UnitDecl], copy: &str, dry_run
             for w in fin.ref_warnings.iter() {
                 warnings.push(format!("{id}: {w}"));
             }
-            u["replacedWhole"] = json!(second.contains_key(&id) || u["whole"].is_string());
+            u["replacedWhole"] = json!(second.get(&id).is_some_and(|s| s.written) || (spec["whole"] == true && r.written));
             if let Some(e) = &fin.error {
                 u["state"] = json!("failed");
                 u["error"] = json!(e);

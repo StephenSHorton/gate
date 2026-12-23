@@ -1,7 +1,8 @@
 -- Runs after the plugin (see prelude.luau): a world job (runWorld) over a unit while someone has a
 -- script of it open in an editor. A write that would close that editor leaves the whole unit alone:
 -- with half of it in, the next land takes what is missing for a person's edit. What only moves the
--- script goes in, and its editor stays. Every check prints ok/FAIL.
+-- script goes in, and its editor stays. A unit that points at what a waiting one brings waits too.
+-- Every check prints ok/FAIL.
 
 do
 	local WS = game:GetService("Workspace")
@@ -55,6 +56,13 @@ do
 	}
 	local main = shop(nil, true)
 	BLOBS.shop = SERIALIZE_TEXT({ main })
+	local function said(r)
+		local out = { r.error }
+		for _, x in r.results or {} do
+			table.insert(out, if x.ok then "ok" else tostring(x.reason))
+		end
+		return table.concat(out, "; ")
+	end
 
 	for _, where in { "the place", "a copy" } do
 		local shared = where == "the place"
@@ -81,24 +89,25 @@ do
 			})
 			return r[1]
 		end
-		local function said(r)
-			local out = { r.error }
-			for _, x in r.results or {} do
-				table.insert(out, if x.ok then "ok" else tostring(x.reason))
-			end
-			return table.concat(out, "; ")
-		end
-		-- with `name` open the job leaves Shop as it is, says which script, and still writes Other
-		local function refused(name, how, case)
+		-- with `name` open the job leaves Shop as it is, says which script, and still writes Other;
+		-- the same when someone opens it only while main's file is on its way
+		local function refused(name, how, what)
 			local s = at[name]
 			local path, was = s:GetFullName(), text()
-			OPEN_DOCS[s] = {}
-			local r = run(how)
-			check(r.error ~= nil and string.find(r.error, path .. " is open in an editor in Studio; close it there", 1, true) == 1, case .. ": says which script is open (" .. said(r) .. ")")
-			check(r.written == nil and text() == was and WS:FindFirstChild("Shop") == unit, case .. ": nothing of the unit is written")
-			check(OPEN_DOCS[s] ~= nil, case .. ": the editor stays open")
-			check(other:GetAttribute("Kind") == "new", case .. ": the job's other unit goes in")
-			OPEN_DOCS[s] = nil
+			for _, late in { false, true } do
+				local case = if late then what .. ", opened meanwhile" else what
+				OPEN_DOCS[s] = if late then nil else {}
+				ON_FILE = function()
+					OPEN_DOCS[s] = {}
+				end
+				local r = run(how)
+				ON_FILE = nil
+				check(r.error ~= nil and string.find(r.error, path .. " is open in an editor in Studio; close it there", 1, true) == 1, case .. ": says which script is open (" .. said(r) .. ")")
+				check(r.written == nil and text() == was and WS:FindFirstChild("Shop") == unit, case .. ": nothing of the unit is written")
+				check(OPEN_DOCS[s] ~= nil, case .. ": the editor stays open")
+				check(other:GetAttribute("Kind") == "new", case .. ": the job's other unit goes in")
+				OPEN_DOCS[s] = nil
+			end
 		end
 
 		unit, at = shop(WS)
@@ -133,9 +142,127 @@ do
 		other:Destroy()
 	end
 
-	-- gate plans such a unit only for a plugin that says it looks (src/world/land.rs)
+	-- lands of small units, each with one open script
 	rawset(game, "PlaceId", 1)
 	IS_COPY, COPY_ID = false, ""
+	-- `fill` puts what the place or main has into the unit, and returns the script
+	local function unitOf(name, fill, parent)
+		local u = make("Folder", name, parent, nil, { GateUnit = name, GateId = "root" })
+		u:AddTag("GateUnit")
+		return u, fill(u, parent == nil)
+	end
+	local function job(name, fill, ops, refs, joints)
+		BLOBS[name] = SERIALIZE_TEXT({ (unitOf(name, fill)) })
+		local u, s = unitOf(name, fill, WS)
+		local fp = fingerprint(buffer.fromstring(SERIALIZE_TEXT({ u })))
+		return { id = name, path = "Workspace." .. name, blob = true, merge = true, expectFp = fp, ops = ops, refs = refs or {}, joints = joints or {} }, u, s
+	end
+
+	-- main changes the class of what holds the script, or takes it out of what goes, folder and all
+	for case, x in {
+		["what holds it is replaced"] = {
+			fill = function(u, main)
+				local m = make(if main then "WorldModel" else "Model", "M", u, nil, { GateId = "m" })
+				return make("Script", "S", m, { Source = "same" }, { GateId = "s" })
+			end,
+			ops = { { op = "replace", gid = "m", class = "WorldModel" } },
+		},
+		["what holds it moves out of what goes"] = {
+			fill = function(u, main)
+				local old = if main then u else make("Model", "Old", u, nil, { GateId = "old" })
+				return make("Script", "S", make("Folder", "Parts", old, nil, { GateId = "f" }), { Source = "same" }, { GateId = "s" })
+			end,
+			ops = {
+				{ op = "move", gid = "f", parent = "root", expect = "old" },
+				{ op = "delete", gid = "old", class = "Model", name = "Old", parent = "root", keep = { "f", "s" } },
+			},
+		},
+	} do
+		local work, u, s = job("Yard", x.fill, x.ops)
+		OPEN_DOCS[s] = {}
+		local r = runWorld("s", 1, { kind = "apply", shared = true, units = { work } })[1]
+		check(r.error == nil and SERIALIZE_TEXT({ u }) == BLOBS.Yard, case .. ": the unit goes in (" .. said(r) .. ")")
+		check(OPEN_DOCS[s] ~= nil and s:IsDescendantOf(u), case .. ": the editor stays open")
+		u:Destroy()
+	end
+
+	-- a script added by hand that main has too, with other text (--take-ours): main's id, then main's text
+	do
+		local work, u, s = job("Yard", function(u, main)
+			make("Part", "Sign", u, nil, { GateId = "sign", Kind = if main then "new" else "old" })
+			return make("Script", "Mine", u, { Source = if main then "main's" else "mine" }, if main then { GateId = "mine" } else nil)
+		end, {
+			{ op = "pair", gid = "mine", parent = "root", name = "Mine", class = "Script" },
+			{ op = "replace", gid = "mine", class = "Script" },
+			{ op = "attr", gid = "sign", name = "Kind", value = str("new"), expect = str("old") },
+		})
+		local was = SERIALIZE_TEXT({ u })
+		OPEN_DOCS[s] = {}
+		local r = runWorld("s", 1, { kind = "apply", shared = true, units = { work } })[1]
+		check(r.error == "Workspace.Yard.Mine is open in an editor in Studio; close it there" and SERIALIZE_TEXT({ u }) == was, "added by hand and open: nothing of the unit is written (" .. said(r) .. ")")
+		OPEN_DOCS[s] = nil
+		r = runWorld("s", 1, { kind = "apply", shared = true, units = { work } })[1]
+		check(said(r) == "ok; ok; ok" and SERIALIZE_TEXT({ u }) == BLOBS.Yard, "added by hand and closed: main's (" .. said(r) .. ")")
+		u:Destroy()
+	end
+
+	-- main adds a Post to Yard, whose script is open; Road's Link points at it; Road's new Kerb holds
+	-- Lane's Plank. Barn's Key points at what Yard has already, and Mill isn't written at all.
+	do
+		CLASS_PROPS.Weld = { Part0 = NONE, Part1 = NONE, C0 = NONE, C1 = NONE, Enabled = true }
+		CFrame = CFrame or { new = function(...)
+			return { ... }
+		end }
+		local cf = { t = "CF", v = { "0", "0", "0", "1", "0", "0", "0", "1", "0", "0", "0", "1" } }
+		local yard, yardUnit, opener = job("Yard", function(u, main)
+			make("Part", "Gate", u, nil, { GateId = "gate" })
+			if main then
+				make("Part", "Post", u, nil, { GateId = "post" })
+			end
+			return make("Script", "Opener", u, { Source = if main then "new" else "old" }, { GateId = "opener" })
+		end, { { op = "insert", gid = "post", parent = "root", class = "Part" }, { op = "replace", gid = "opener", class = "Script" } })
+		local function link(name, target, ops)
+			return job(name, function(u, main)
+				if main and ops then
+					make("Part", "Kerb", u, nil, { GateId = "kerb" })
+				end
+				return make("ObjectValue", "Link", u, nil, { GateId = "link" })
+			end, ops or {}, { { instance = "link", property = "Value", target = target, check = true } })
+		end
+		local road, roadUnit, roadLink = link("Road", "Workspace.Yard.Post", { { op = "insert", gid = "kerb", parent = "root", class = "Part" } })
+		local barn, barnUnit, barnLink = link("Barn", "Workspace.Yard.Gate")
+		local mill, millUnit = link("Mill", "Workspace.Yard.Post")
+		mill = { id = "Mill", path = mill.path, refsOnly = true, ops = {}, refs = mill.refs }
+		local lane, laneUnit, plank = job("Lane", function(u)
+			return make("Part", "Plank", u, nil, { GateId = "plank" })
+		end, {}, {}, { { class = "Weld", name = "Hold", parent = "plank", part0 = "gid:plank", part1 = "Workspace.Road.Kerb", c0 = cf, c1 = cf, enabled = true } })
+		local all = { lane, road, yard, barn, mill }
+		OPEN_DOCS[opener] = {}
+		local r = runWorld("s", 1, { kind = "apply", shared = true, units = all })
+		local why = "Workspace.Yard.Opener is open in an editor in Studio; close it there"
+		check(r[3].error == why, "it says which script is open (" .. said(r[3]) .. ")")
+		why = "Workspace.Yard.Post comes with unit Yard, which waits: " .. why
+		check(r[2].error == why and r[2].written == nil and not roadUnit:FindFirstChild("Kerb"), "what points at something it brings waits too, whole (" .. said(r[2]) .. ")")
+		why = "Workspace.Road.Kerb comes with unit Road, which waits: " .. why
+		check(r[1].error == why and r[1].written == nil, "and so does what is joined to something that one brings (" .. said(r[1]) .. ")")
+		check(r[4].error == nil and barnLink.Value == yardUnit:FindFirstChild("Gate"), "what points at something that is there goes in (" .. said(r[4]) .. ")")
+		check(r[5].error == nil, "a unit that isn't written waits for nothing (" .. said(r[5]) .. ")")
+		-- (and with main's whole file over Yard)
+		local over = table.clone(yard)
+		over.ops, over.whole, over.merge = {}, true, nil
+		r = runWorld("s", 1, { kind = "apply", shared = true, units = { road, over } })
+		check(r[1].error == "Workspace.Yard.Post comes with unit Yard, which waits: " .. tostring(r[2].error), "one replaced whole holds it back the same way (" .. said(r[1]) .. ")")
+		OPEN_DOCS[opener] = nil
+		r = runWorld("s", 2, { kind = "apply", shared = true, units = { lane, road, yard } })
+		local hold = plank:FindFirstChild("Hold")
+		check(roadLink.Value ~= nil and roadLink.Value == yardUnit:FindFirstChild("Post"), "closed, all go in: the reference points at it (" .. said(r[2]) .. ")")
+		check(hold ~= nil and hold.Part1 == roadUnit:FindFirstChild("Kerb"), "and the joint is made (" .. said(r[1]) .. ")")
+		for _, u in { yardUnit, roadUnit, barnUnit, millUnit, laneUnit } do
+			u:Destroy()
+		end
+	end
+
+	-- gate plans such a unit only for a plugin that says it looks (src/world/land.rs)
 	local unit = shop(WS)
 	local r = runWorld("s", 1, { kind = "read", shared = true, units = { { id = "shop", path = "Workspace.Shop" } } })
 	check(table.find(r[1].features or {}, "openScripts") ~= nil, "the shared read says that it looks for open scripts")

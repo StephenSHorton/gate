@@ -1901,12 +1901,19 @@ function Models.openUnder(root: Instance, leaves: { [Instance]: boolean }?): str
 end
 
 -- The first editor a unit's `ops` would close, in the same words: that of a script main changed
--- (a replace), or of one in what main deleted that no move takes out first. nil: none.
+-- (a replace), or of one in what main deleted that no move takes out first. nil: none. `live`: the
+-- unit by GateId; it gains what a `pair` finds (added by hand, main's too, and replaced as such).
 function Models.openFor(live: { [string]: Instance }, ops: { any }): string?
 	local leaves: { [Instance]: boolean } = {}
 	for _, op in ops do
 		if op.op == "move" and live[op.gid] then
 			leaves[live[op.gid]] = true
+		elseif op.op == "pair" and live[op.parent] and not live[op.gid] then
+			for _, c in live[op.parent]:GetChildren() do
+				if c.Name == op.name and c.ClassName == op.class and c:GetAttribute("GateId") == nil then
+					live[op.gid] = c
+				end
+			end
 		end
 	end
 	for _, op in ops do
@@ -4970,6 +4977,53 @@ function RefWalk.retire(forSession: string, u: any, st: any): any
 	return { unit = u.id, removed = not left and not why, written = true }
 end
 
+-- The units of an apply job that wait (index -> why), looked at before any is written: one that
+-- would close an open script's editor (worldUnit looks again right before it writes), and one with
+-- a reference or joint to what such a unit brings. Written now, that would point at nothing and
+-- still count as landed or pushed, so nothing would point it later.
+function Models.held(units: { any }): { [number]: string }
+	local held: { [number]: string } = {}
+	for k, u in units do
+		local root = if u.byPath == true then resolveUnitPath(tostring(u.path)) else findUnit(u, false)
+		if root and (u.whole or u.refresh) then
+			held[k] = Models.openUnder(root) :: any
+		elseif root and type(u.ops) == "table" and #u.ops > 0 then
+			held[k] = Models.openFor(byGid(root), u.ops) :: any
+		end
+	end
+	local function needs(u: any): string?
+		local names: { string } = {}
+		for _, x in if type(u.refs) == "table" then u.refs else {} do
+			table.insert(names, tostring(x.target))
+		end
+		for _, j in if type(u.joints) == "table" then u.joints else {} do
+			table.insert(names, tostring(j.part0))
+			table.insert(names, tostring(j.part1))
+		end
+		for from, why in held do
+			local top = tostring(units[from].path) .. "."
+			for _, name in names do
+				if string.sub(name, 1, #top) == top and not resolveUnitPath(name) then
+					return name .. " comes with unit " .. tostring(units[from].id) .. ", which waits: " .. why
+				end
+			end
+		end
+		return nil
+	end
+	local more = next(held) ~= nil
+	while more do
+		more = false
+		for k, u in units do
+			local why = if held[k] or u.refsOnly then nil else needs(u)
+			if why then
+				held[k] = why
+				more = true
+			end
+		end
+	end
+	return held
+end
+
 -- The first half of one unit of a world job: find it, write it (apply), give it ids (pull).
 -- Returns its result so far; `st.root` is the unit for the second half (`finishUnit`), which
 -- runs once every unit of the job is written, so references between units resolve.
@@ -6453,6 +6507,7 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	end
 	local function body()
 		local states = {}
+		local held = if kind == "apply" then Models.held(units) else {}
 		-- every unit written first ...
 		for k, u in units do
 			-- `live`: a live read's options (src/world/live.rs); `lease`: the land lease a shared
@@ -6462,6 +6517,8 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 			local ok, r
 			if shared and kind == "apply" and not (u.retire == true or u.insertUnit or u.whole or u.refsOnly or u.merge or u.pivotMerge) then
 				ok, r = false, "gate land lands whole units or merges"
+			elseif held[k] then
+				ok, r = false, held[k]
 			else
 				ok, r = pcall(function()
 					if shared and kind == "apply" then
