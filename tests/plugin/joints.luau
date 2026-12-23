@@ -161,6 +161,13 @@ do
 		d:Destroy()
 		r = applyWorldOps(rig, { to("c", nil) }, nil, true, nil)
 		check(r[1].ok and w.Part0 == c, "re-pointed weld: a part that is gone is none (" .. reason(r, 1) .. ")")
+		-- they cut it and pasted it back: the paste has its id, but the weld doesn't join it, and the
+		-- plan read none
+		w.Part0 = make("Part", "D", rig, { CFrame = text(0) }, { GateId = "d" })
+		w.Part0:Destroy()
+		make("Part", "D", rig, { CFrame = text(0) }, { GateId = "d" })
+		r = applyWorldOps(rig, { to("c", nil) }, nil, true, nil)
+		check(r[1].ok and w.Part0 == c, "re-pointed weld: a part that was cut and pasted is none (" .. reason(r, 1) .. ")")
 	elseif CASE == "untouched" then
 		-- nothing these ops can drag: no joint is turned off and on
 		local w = make("WeldConstraint", "W", rig, { Part0 = a, Part1 = b }, { GateId = "w" })
