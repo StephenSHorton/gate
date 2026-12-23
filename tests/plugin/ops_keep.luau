@@ -38,6 +38,12 @@ do
 		clear(self, nil)
 		return plainDestroy(self)
 	end
+	-- (and only a part can be one)
+	local plainSet = Inst.__newindex
+	Inst.__newindex = function(i, k, v)
+		assert(k ~= "PrimaryPart" or v == nil or v:IsA("BasePart"), "BasePart expected")
+		return plainSet(i, k, v)
+	end
 
 	-- House > Door (a Model: P1 P2 P3, PrimaryPart P2); House's own PrimaryPart is Door's P2 too
 	local function house(parent, class)
@@ -128,6 +134,26 @@ do
 			door = h:FindFirstChild("Door")
 			check(said(r) == "ok; ok" and door.PrimaryPart ~= nil and door.PrimaryPart == door:FindFirstChild("P3"), where .. ": " .. ops[1].gid .. ", then " .. ops[2].gid .. ": main's PrimaryPart, the new part (" .. said(r) .. ")")
 			check(noPivot(h, door), where .. ": " .. ops[1].gid .. ", then " .. ops[2].gid .. ": no pivot")
+			h:Destroy()
+		end
+
+		-- main made the PrimaryPart itself a model, and named another part, or none
+		for _, new in { "p1", false } do
+			h, old = house(WS)
+			ours = house(nil)
+			local file = ours:FindFirstChild("Door")
+			file:FindFirstChild("P2"):Destroy()
+			make("Model", "P2", file, nil, { GateId = "p2" })
+			local ops = { { op = "replace", gid = "p2", class = "Model" } }
+			for _, gid in { "door", "house" } do
+				table.insert(ops, { op = "set", gid = gid, prop = "PrimaryPart", value = { t = "ref", v = if gid == "door" and new then new else nil }, expect = { t = "ref", v = "p2" } })
+			end
+			r = apply(h, ops, ours)
+			local want = if new then old:FindFirstChild("P1") else nil
+			local case = where .. ": main made the PrimaryPart a model, " .. (if new then "another one" else "none") .. " in its place"
+			check(said(r) == "ok; ok; ok" and old:FindFirstChild("P2").ClassName == "Model", case .. " (" .. said(r) .. ")")
+			check(old.PrimaryPart == want and h.PrimaryPart == nil, case .. ": main's in both models (" .. tostring(old.PrimaryPart) .. ", " .. tostring(h.PrimaryPart) .. ")")
+			check(noPivot(h, old), case .. ": no pivot")
 			h:Destroy()
 		end
 

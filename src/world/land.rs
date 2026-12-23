@@ -31,7 +31,8 @@
 //!   sidecar at the stamp's commit); instances a land inserts get theirs and their **joints across the unit's
 //!   edge** (`units/<id>.joints.json`) back. References from elsewhere in the place into an
 //!   instance a land deletes refuse it; into one it replaces, the plugin points them at the new
-//!   instance.
+//!   instance. One that needs what another unit brings, when that one didn't go in, or only after
+//!   it, is noted in the stamp ([`Left`]): the unit is `unfinished`, and the next land makes it.
 //! - **A moved `ProceduralModel`** lands as a `pivot` op, only with a plugin that says it knows it
 //!   (`features` in its read answer, [`PIVOT_FEATURE`]).
 //! - **Child order:** a land puts main's child order back with `order` ops (`merge::plan_order`;
@@ -77,6 +78,10 @@ pub struct Stamp {
     /// from before they were kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs: Option<Vec<OutRef>>,
+    /// What of main's file for the unit the land couldn't put in. A gate from before this field
+    /// writes the stamp back without it: then those stay as the place has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Left>,
     /// The unit's [`Tree::content_fp`] once Studio had settled what the land wrote (`fp` is from
     /// before that wait): what the world mirror reads later when nobody touched it. None when
     /// someone changed it meanwhile, and for a unit an older gate landed. In the record this and
@@ -88,6 +93,62 @@ pub struct Stamp {
     /// [`LIVE_KEYS`]. The world mirror reports the ones its branch didn't have yet as a person's.
     #[serde(skip)]
     pub live: Vec<String>,
+}
+
+/// The references and joints out of a unit a land had to leave as they were, because what they need
+/// comes with a unit that didn't go in, or only after it. In the stamp, since the merge base must
+/// say what the place holds: by main's sidecar alone an empty reference reads as one a person
+/// cleared, and stays empty for good.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Left {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<LeftRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joints: Vec<LeftJoint>,
+}
+
+/// `instance` and `property` as an [`OutRef`]'s; `target`: what the place holds there (None: empty).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeftRef {
+    pub instance: String,
+    pub property: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// What the plugin tells a [`Joint`] by when it makes the missing ones.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeftJoint {
+    pub parent: String,
+    pub class: String,
+    pub name: String,
+}
+
+impl Left {
+    /// `refs`, a sidecar's, as the land that left these had to leave the place.
+    fn held(left: Option<&Left>, mut refs: Vec<OutRef>) -> Vec<OutRef> {
+        for l in left.map_or(&[][..], |l| &l.refs) {
+            refs.retain(|r| !(r.instance == l.instance && r.property == l.property));
+            if let Some(target) = &l.target {
+                refs.push(OutRef { instance: l.instance.clone(), property: l.property.clone(), target: target.clone() });
+            }
+        }
+        refs
+    }
+
+    fn joint(left: Option<&Left>, j: &Joint) -> bool {
+        left.is_some_and(|l| l.joints.iter().any(|x| x.parent == j.parent && x.class == j.class && x.name == j.name))
+    }
+
+    /// `self`'s, over `was`'s where both have one.
+    fn over(self, was: Option<Left>) -> Left {
+        let mut all = was.unwrap_or_default();
+        all.refs.retain(|r| !self.refs.iter().any(|x| x.instance == r.instance && x.property == r.property));
+        all.refs.extend(self.refs);
+        all.joints.retain(|j| !self.joints.contains(j));
+        all.joints.extend(self.joints);
+        all
+    }
 }
 
 /// What the world mirror knows a stamped unit by (`world.mirror.<id>`): [`Stamp::settled`] and
@@ -299,13 +360,14 @@ fn landed_file(repo: &Repo, project_rel: &str, id: &str, stamp: &Stamp) -> Optio
     Some((file.to_string(), files.iter().any(|(p, _)| *p == refs).then_some(refs)))
 }
 
-/// The references out of unit `id` as Git has them at the commit it landed from, sorted (no sidecar
-/// beside its file: none). None when this clone can't say. The stamp's own list won't do: it is what
-/// the place held after the land, with a reference a person had pointed elsewhere.
+/// The references out of unit `id` as Git has them at the commit it landed from, but for those the
+/// land had to leave ([`Left`]), sorted (no sidecar beside its file: none). None when this clone
+/// can't say. The stamp's own list won't do: it is what the place held after the land, with a
+/// reference a person had pointed elsewhere.
 pub(super) fn landed_refs(repo: &Repo, project_rel: &str, id: &str, stamp: &Stamp) -> Option<Vec<OutRef>> {
     let Some(refs) = landed_file(repo, project_rel, id, stamp)?.1 else { return Some(vec![]) };
     let text = git(&repo.here, &["show", &format!("{}:{refs}", stamp.sha)]).ok()?;
-    parse_refs(&text, &refs).ok().map(sorted)
+    parse_refs(&text, &refs).ok().map(|list| sorted(Left::held(stamp.left.as_ref(), list)))
 }
 
 /// The `units.json` of another project of this repo that has unit `id` at `tip`, when that
@@ -327,19 +389,23 @@ fn joints_at(repo: &Repo, sha: &str, file: &str) -> Vec<Joint> {
 }
 
 /// The units this land has work for: never landed, a new file, path, references or joints
-/// sidecar since the last land (the sidecars compared at the stamp's commit, when `repo` has
-/// it), or named by `--replace`.
+/// sidecar since the last land, something that land had to leave ([`Left`]), or named by
+/// `--replace`.
 pub fn pending<'a>(units: &'a [LandUnit], stamps: &Stamps, replace: Option<&[String]>, repo: Option<&Repo>) -> Vec<&'a LandUnit> {
     units
         .iter()
-        .filter(|o| {
-            let Some(s) = stamps.get(&o.decl.id).filter(|s| s.path == o.decl.path && o.blob.as_deref() == Some(s.blob.as_str())) else { return true };
-            let sidecars_moved = repo.filter(|r| r.has_commit(&s.sha)).is_some_and(|r| {
-                sorted(refs_at(r, &s.sha, &o.refs_file)) != sorted(o.refs.clone()) || joints_at(r, &s.sha, &o.joints_file) != o.joints
-            });
-            forced(replace, &o.decl.id) || sidecars_moved
-        })
+        .filter(|o| forced(replace, &o.decl.id) || stamps.get(&o.decl.id).is_none_or(|s| s.left.is_some() || moved_since(o, s, repo)))
         .collect()
+}
+
+/// Whether main has another file, path, references or joints for unit `o` than the ones stamp `s`
+/// is for (the sidecars compared at the stamp's commit, when `repo` has it).
+fn moved_since(o: &LandUnit, s: &Stamp, repo: Option<&Repo>) -> bool {
+    s.path != o.decl.path
+        || o.blob.as_deref() != Some(s.blob.as_str())
+        || repo.filter(|r| r.has_commit(&s.sha)).is_some_and(|r| {
+            sorted(refs_at(r, &s.sha, &o.refs_file)) != sorted(o.refs.clone()) || joints_at(r, &s.sha, &o.joints_file) != o.joints
+        })
 }
 
 /// Where a land's world part runs.
@@ -397,6 +463,9 @@ enum Decision {
     /// Live already holds what main wants: stamp it, write nothing.
     /// `settled` and `live`: as the stamp's ([`Stamp`]).
     AlreadyThere { fp: String, refs: Option<Vec<OutRef>>, kept: Vec<String>, settled: String, live: Vec<String> },
+    /// A person deleted the unit, and only what the last land had to leave in it made it wait:
+    /// nothing to finish.
+    Deleted,
     Merge(Box<Merged>),
     Refuse { error: String, changes: Vec<String>, conflicts: Vec<Conflict> },
 }
@@ -407,8 +476,10 @@ struct Merged {
     expect_fp: String,
     /// References out of the unit to point or clear ([`merge_refs`]).
     refs: Vec<Value>,
-    /// Joints to make again (their parent is inserted).
+    /// Joints to make again (their parent is inserted, or the last land had to leave them).
     joints: Vec<Joint>,
+    /// What of `refs` and `joints` the last land had to leave, in words.
+    finishes: Vec<String>,
     /// What people changed live since the last land ([`change_keys`]).
     live: BTreeSet<String>,
     /// What the land says about this unit, written or not (a dry run too).
@@ -929,6 +1000,7 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     let Some(b) = &live.bytes else {
         return Ok(match live.r["why"].as_str() {
             Some(why) => refuse(format!("{why}. Something gate doesn't manage is at {} in the shared place: ask the person to move or rename it, or `gate world adopt {id} --shared` to make it this unit", o.decl.path)),
+            None if !force && stamp.is_some_and(|s| s.left.is_some() && !moved_since(o, s, Some(c.repo))) => Decision::Deleted,
             None if stamp.is_some() && !force => refuse(format!(
                 "{id} was deleted in the shared place since it landed (from {}); gate never brings it back by itself. If it belongs there, `gate land --replace {id}` (with the person's yes); if not, remove it from world/units.json in main",
                 short(&stamp.unwrap().sha)
@@ -961,7 +1033,8 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
         } else {
             !over_edits && lt.same_content(ours)
         };
-        if matches && refs_moved.is_empty() && refs_same {
+        let left_joints = stamp.and_then(|s| s.left.as_ref()).is_some_and(|l| !l.joints.is_empty());
+        if matches && refs_moved.is_empty() && refs_same && !left_joints {
             return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![], settled: lt.content_fp(), live: vec![] });
         }
         return Ok(Decision::Replace { expect_fp, over_edits });
@@ -1007,8 +1080,9 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     };
     let bt = Tree::read(&base_bytes).map_err(|e| format!("the file {id} last landed (blob {}) didn't read: {e}", short(&stamp.blob)))?;
     let take = |g: &str, k: &str| c.take.iter().any(|(u, tg, tk)| u == id && tg == g && (tk == k || tk == "*"));
-    // (base: the sidecar the last land delivered, at the stamp's commit)
-    let base_refs: Vec<OutRef> = refs_at(c.repo, &stamp.sha, &o.refs_file);
+    // (base: the sidecar the last land delivered, at the stamp's commit, but for what it had to leave)
+    let left = stamp.left.as_ref();
+    let base_refs: Vec<OutRef> = Left::held(left, refs_at(c.repo, &stamp.sha, &o.refs_file));
     let live_refs = live.refs.clone().unwrap_or_default();
     // (per generator: its source at the unit's last land and at the last land of code)
     let sources = std::cell::RefCell::new(BTreeMap::new());
@@ -1139,7 +1213,19 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     // (and the joints of a replace an earlier land wrote but may not have finished: restore
     // only makes missing ones)
     let fresh = |g: &str| inserted.contains(g) || replaced.contains(g) || m.already_replaced.iter().any(|x| x == g);
-    let joints: Vec<Joint> = o.joints.iter().filter(|j| fresh(&j.parent) || !base_joints.contains(j)).cloned().collect();
+    let joints: Vec<Joint> = o.joints.iter().filter(|j| fresh(&j.parent) || !base_joints.contains(j) || Left::joint(left, j)).cloned().collect();
+    let finishes: Vec<String> = {
+        let at = |g: &str| obg.get(g).map_or_else(|| g.to_string(), |&i| ob.path(i));
+        let refs = left.into_iter().flat_map(|l| &l.refs).filter_map(|l| {
+            let r = point.iter().find(|r| r["instance"] == l.instance.as_str() && r["property"] == l.property.as_str())?;
+            Some(format!("point {}.{} at {}", at(&l.instance), l.property, r["target"].as_str()?))
+        });
+        let ties = joints.iter().filter(|j| Left::joint(left, j)).filter_map(|j| {
+            let part = [&j.part0, &j.part1].into_iter().find(|p| !p.is_empty() && !p.starts_with("gid:"))?;
+            Some(format!("join {}.{} to {part}", at(&j.parent), j.name))
+        });
+        refs.chain(ties).collect()
+    };
     // child order: an older plugin can't apply `order` ops. With nothing else to write, stamping
     // main's file would lose main's order for good, so the unit is refused; with other ops, the
     // land says what it leaves out
@@ -1171,7 +1257,7 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
         return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: std::mem::take(&mut m.kept), settled: lt.content_fp(), live: live_in(&by_people, ours, &lt) });
     }
     hold_removals(&mut m.ops, &point, &live_refs);
-    Ok(Decision::Merge(Box::new(Merged { m, expect_fp, refs: point, joints, live: by_people, warnings })))
+    Ok(Decision::Merge(Box::new(Merged { m, expect_fp, refs: point, joints, finishes, live: by_people, warnings })))
 }
 
 /// The paths of the `ops` that would close a script's editor in Studio, done by a plugin that
@@ -1266,6 +1352,7 @@ impl Plan {
                     v["kept"] = json!(kept);
                 }
             }
+            Some(Decision::Deleted) => v["state"] = json!("deleted"),
             Some(Decision::Insert) => {
                 v["state"] = json!("planned");
                 v["action"] = json!("insert");
@@ -1281,6 +1368,9 @@ impl Plan {
                 v["state"] = json!("planned");
                 v["action"] = json!("merge");
                 v["ops"] = json!(mg.m.ops.iter().map(op_words).collect::<Vec<_>>());
+                if !mg.finishes.is_empty() {
+                    v["finishes"] = json!(mg.finishes);
+                }
                 if !mg.m.kept.is_empty() {
                     v["kept"] = json!(mg.m.kept);
                 }
@@ -1537,6 +1627,49 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
         }
     }
     let order = std::mem::take(&mut plan.order);
+    // units of this land that didn't go in, or only with the second job: what they bring wasn't there
+    // when the references of the others were pointed
+    let absent = |id: &String| match plan.decided.get(id) {
+        None | Some(Decision::Refuse { .. }) => true,
+        _ if retry.contains(id) => true,
+        Some(Decision::AlreadyThere { .. } | Decision::Deleted) => false,
+        Some(_) => applied.get(id).is_none_or(|a| a.error.is_some() || !a.failed.is_empty()),
+    };
+    let absent: Vec<&UnitDecl> = order.iter().filter(|id| absent(id)).map(|id| &unit(id).decl).collect();
+    let from = |path: &str| absent.iter().find(|u| path.strip_prefix(u.path.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
+    // what of unit `o` needs such a thing and didn't get it, for the stamp and in words
+    let missed = |o: &LandUnit, d: &Decision, a: &Applied, ours: &Tree| -> (Left, Vec<String>) {
+        let (mut left, mut words) = (Left::default(), vec![]);
+        let (refs, joints): (Vec<OutRef>, &[Joint]) = match d {
+            Decision::Merge(mg) => (mg.refs.iter().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect(), &mg.joints),
+            _ => (o.refs.clone(), &o.joints),
+        };
+        let Some(now) = &a.refs else { return (left, words) };
+        let ids = ours.by_gid();
+        let at = |gid: &str| ids.get(gid).map_or_else(|| gid.to_string(), |&i| ours.path(i));
+        for r in &refs {
+            let holds = now.iter().find(|n| n.instance == r.instance && n.property == r.property).map(|n| n.target.clone());
+            // (nothing to finish where a person has their own, or took the holder away)
+            let theirs = a.ref_contended.iter().any(|x| x["instance"] == r.instance.as_str() && x["property"] == r.property.as_str())
+                || a.ref_warnings.iter().any(|w| w.starts_with(&format!("{} of {}: ", r.property, r.instance)));
+            if holds.as_ref() == Some(&r.target) || theirs {
+                continue;
+            }
+            if let Some(u) = from(&r.target) {
+                words.push(format!("{}.{} couldn't be pointed at {} (unit {} wasn't in yet)", at(&r.instance), r.property, r.target, u.id));
+                left.refs.push(LeftRef { instance: r.instance.clone(), property: r.property.clone(), target: holds });
+            }
+        }
+        for j in joints {
+            // (that a joint wasn't made the plugin only says in words)
+            let unmade = [&j.part0, &j.part1].iter().any(|p| a.ref_warnings.iter().any(|w| w.contains(&format!(".{}: {p} isn't in the place, so the joint wasn't made", j.name))));
+            if let Some((p, u)) = [&j.part0, &j.part1].iter().filter(|_| unmade).find_map(|p| Some((p, from(p)?))) {
+                words.push(format!("{}.{} couldn't be joined to {p} (unit {} wasn't in yet)", at(&j.parent), j.name, u.id));
+                left.joints.push(LeftJoint { parent: j.parent.clone(), class: j.class.clone(), name: j.name.clone() });
+            }
+        }
+        (left, words)
+    };
     for id in &order {
         let mut v = plan.unit_json(id);
         let Some(d) = plan.decided.get(id) else {
@@ -1545,12 +1678,25 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
         };
         let o = unit(id);
         let blob = o.blob.clone().unwrap_or_default();
-        let stamp = |fp: String, refs: Option<Vec<OutRef>>, settled: Option<String>, live: Vec<String>| Stamp { path: o.decl.path.clone(), blob: blob.clone(), fp, sha: c.tip.to_string(), refs: refs.map(sorted), settled, live };
+        let stamp = |fp: String, refs: Option<Vec<OutRef>>, left: Left, settled: Option<String>, live: Vec<String>| Stamp {
+            path: o.decl.path.clone(),
+            blob: blob.clone(),
+            fp,
+            sha: c.tip.to_string(),
+            refs: refs.map(sorted),
+            left: (left != Left::default()).then_some(left),
+            settled,
+            live,
+        };
         let unstamped = |v: &mut Value, why: String| {
+            // (without its flag, a land finds nothing to do for a unit only `--replace` named)
+            let again = if forced(c.replace, id) {
+                format!("Land again with --replace {id}")
+            } else {
+                "Land again: it merges from the old stamp, so what this land wrote reads as already there".into()
+            };
             v["state"] = json!("unstamped");
-            v["error"] = json!(format!(
-                "gate wrote {id} into the shared place, but {why}, so it isn't stamped (its old stamp stays). Land again: it merges from the old stamp, so what this land wrote reads as already there"
-            ));
+            v["error"] = json!(format!("gate wrote {id} into the shared place, but {why}, so it isn't stamped (its old stamp stays). {again}"));
         };
         if let Decision::Merge(mg) = d {
             out.warnings.extend(mg.warnings.iter().cloned());
@@ -1559,7 +1705,12 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
             Decision::Refuse { .. } => {}
             Decision::AlreadyThere { fp, refs, settled, live, .. } => {
                 if !c.dry_run {
-                    out.stamps.insert(id.clone(), stamp(fp.clone(), refs.clone(), Some(settled.clone()), live.clone()));
+                    out.stamps.insert(id.clone(), stamp(fp.clone(), refs.clone(), Left::default(), Some(settled.clone()), live.clone()));
+                }
+            }
+            Decision::Deleted => {
+                if let Some(s) = out.stamps.get_mut(id).filter(|_| !c.dry_run) {
+                    s.left = None;
                 }
             }
             _ if c.dry_run => {}
@@ -1584,6 +1735,16 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                 };
                 for w in a.ref_warnings.iter().chain(&a.skipped) {
                     out.warnings.push(format!("{id}: {w}"));
+                }
+                let (_, ot) = &plan.ours[id];
+                let (left, words) = missed(o, d, a, ot);
+                if !words.is_empty() {
+                    v["left"] = json!(words);
+                    v.as_object_mut().unwrap().remove("finishes");
+                    // (for a unit that keeps its old stamp; a new one replaces it below)
+                    if let Some(s) = out.stamps.get_mut(id).filter(|s| s.path == o.decl.path) {
+                        s.left = Some(left.clone().over(s.left.take()));
+                    }
                 }
                 if let Some(e) = &a.error {
                     if a.written {
@@ -1639,7 +1800,12 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                 let fp = nt.fingerprint();
                 v["state"] = json!(action);
                 v["fp"] = json!(fp);
-                let (_, ot) = &plan.ours[id];
+                if let Some(first) = words.first() {
+                    let more = if words.len() > 1 { format!(", and {} more (under left)", words.len() - 1) } else { String::new() };
+                    v["state"] = json!("unfinished");
+                    v["landed"] = json!(action);
+                    v["error"] = json!(format!("{id} was {action}, but {first}{more}. Its stamp says so: land again once that unit is in, and the land finishes it"));
+                }
                 // read back after the settle wait: the same unit, so what it holds from now on
                 // (Studio attaching an accessory by itself included)
                 let settled = a.after.as_deref().and_then(|b| Tree::read(b).ok()).filter(|at| same_but_attached(&nt, at)).map(|at| at.content_fp());
@@ -1670,7 +1836,7 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                         out.units.push(v);
                         continue;
                     }
-                    out.stamps.insert(id.clone(), stamp(fp, a.refs.clone(), settled, live_in(&mg.live, ot, &nt)));
+                    out.stamps.insert(id.clone(), stamp(fp, a.refs.clone(), left, settled, live_in(&mg.live, ot, &nt)));
                     out.units.push(v);
                     continue;
                 }
@@ -1697,12 +1863,12 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                         v["changes"] = json!(during);
                     }
                 }
-                out.stamps.insert(id.clone(), stamp(fp, a.refs.clone(), settled, vec![]));
+                out.stamps.insert(id.clone(), stamp(fp, a.refs.clone(), left, settled, vec![]));
             }
         }
         out.units.push(v);
     }
-    if out.units.iter().any(|u| matches!(u["state"].as_str(), Some("refused" | "notApplied" | "unstamped" | "changedDuringLand" | "contended"))) {
+    if out.units.iter().any(|u| matches!(u["state"].as_str(), Some("refused" | "notApplied" | "unstamped" | "unfinished" | "changedDuringLand" | "contended"))) {
         out.code = 2;
     }
     if out.error.is_some() {
@@ -1721,6 +1887,7 @@ pub fn text(units: &[Value]) -> String {
             ("planned", Some(a)) => format!("would {a}"),
             ("unknown", _) => "unknown whether it was written".to_string(),
             ("alreadyThere", _) => "already holds main's changes (stamped)".to_string(),
+            ("deleted", _) => "was deleted in the shared place, so nothing in it is left to finish".to_string(),
             (s, _) => s.to_string(),
         };
         let over = if u["overEdits"] == true { " (over Studio edits, --replace)" } else { "" };
@@ -1740,8 +1907,10 @@ pub fn text(units: &[Value]) -> String {
         for c in u["ops"].as_array().into_iter().flatten().take(20) {
             t.push_str(&format!("    {}\n", c.as_str().unwrap_or("")));
         }
-        for c in u["kept"].as_array().into_iter().flatten().take(20) {
-            t.push_str(&format!("    kept: {}\n", c.as_str().unwrap_or("")));
+        for what in ["finishes", "left", "kept"] {
+            for c in u[what].as_array().into_iter().flatten().take(20) {
+                t.push_str(&format!("    {what}: {}\n", c.as_str().unwrap_or("")));
+            }
         }
         for c in u["contended"].as_array().into_iter().flatten() {
             t.push_str(&format!("    contended: {}.{}: wrote {}, reads {}\n", c["path"].as_str().unwrap_or("?"), c["prop"].as_str().unwrap_or("?"), c["ours"].as_str().unwrap_or("?"), c["now"].as_str().unwrap_or("?")));
@@ -1784,7 +1953,7 @@ mod tests {
         let blob = |path: &str| git(&d, &["rev-parse", &format!("HEAD:{path}")]).unwrap();
         let (shelf, rack) = (blob("a/world/units/shelf.rbxm"), blob("a/world/units/rack.rbxm"));
         let repo = Repo { here: d.clone(), common: d.join(".git"), main_worktree: d.clone() };
-        let stamp = |blob: &str, sha: &str| Stamp { path: "Workspace.X".into(), blob: blob.into(), fp: "f".into(), sha: sha.into(), refs: None, settled: None, live: vec![] };
+        let stamp = |blob: &str, sha: &str| Stamp { path: "Workspace.X".into(), blob: blob.into(), fp: "f".into(), sha: sha.into(), refs: None, left: None, settled: None, live: vec![] };
         let targets = |project: &str, id: &str, blob: &str, sha: &str| {
             landed_refs(&repo, project, id, &stamp(blob, sha)).map(|l| l.into_iter().map(|r| r.target).collect::<Vec<_>>())
         };
@@ -1971,7 +2140,7 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
     fn a_units_only_land_keeps_the_record_fields_it_does_not_know() {
         let read = newer_gates_record();
         let mut stamps = stamps_of(Some(&read.to_string()));
-        stamps.insert("crate".into(), Stamp { path: "Workspace.Crate".into(), blob: "c".into(), fp: "cf".into(), sha: "new".into(), refs: None, settled: None, live: vec![] });
+        stamps.insert("crate".into(), Stamp { path: "Workspace.Crate".into(), blob: "c".into(), fp: "cf".into(), sha: "new".into(), refs: None, left: None, settled: None, live: vec![] });
         // owned units only: the code didn't move, so the record's prev and roots stay
         let mut o = owned(read["prev"].clone());
         o["roots"] = read["roots"].clone();
@@ -2004,7 +2173,7 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
     /// back without them: they come back for the units it left as they were.
     #[test]
     fn an_older_gates_land_keeps_what_the_mirror_knows_a_unit_by() {
-        let st = |fp: &str, live: &[&str]| Stamp { path: "Workspace.X".into(), blob: "b".into(), fp: fp.into(), sha: "s".into(), refs: Some(vec![]), settled: Some(format!("{fp} settled")), live: live.iter().map(|l| l.to_string()).collect() };
+        let st = |fp: &str, live: &[&str]| Stamp { path: "Workspace.X".into(), blob: "b".into(), fp: fp.into(), sha: "s".into(), refs: Some(vec![]), left: None, settled: Some(format!("{fp} settled")), live: live.iter().map(|l| l.to_string()).collect() };
         let stamps: Stamps = [("harbor".to_string(), st("f1", &["h.Color"])), ("shelf".to_string(), st("f2", &[]))].into();
         let rec = next_record(None, &owned(Value::Null), &stamps);
         assert_eq!(stamps_of(Some(&rec.to_string())), stamps);
@@ -2025,11 +2194,37 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         assert!(next_record(Some(&rec), &owned(Value::Null), &Stamps::new()).get("world").is_none());
     }
 
+    /// What a land couldn't put in goes through the record, and makes its unit wait.
+    #[test]
+    fn what_a_land_left_is_kept_in_the_stamp_and_makes_the_unit_wait() {
+        let left_ref = |inst: &str, prop: &str, target: Option<&str>| LeftRef { instance: inst.into(), property: prop.into(), target: target.map(String::from) };
+        let weld = |name: &str| LeftJoint { parent: "p".into(), class: "Weld".into(), name: name.into() };
+        let left = Left { refs: vec![left_ref("a", "Value", Some("W.Old")), left_ref("b", "Adornee", None)], joints: vec![weld("W1")] };
+        // the sidecar as the place has it: an old target, none, and one that did go in
+        let sidecar = vec![r("a", "Value", "W.New"), r("b", "Adornee", "W.New"), r("b", "Value", "W.New")];
+        assert_eq!(sorted(Left::held(Some(&left), sidecar.clone())), vec![r("a", "Value", "W.Old"), r("b", "Value", "W.New")]);
+        assert_eq!(Left::held(None, sidecar.clone()), sidecar);
+        // a later land that wrote, but kept this stamp: its own over these
+        let later = Left { refs: vec![left_ref("a", "Value", Some("W.Mid"))], joints: vec![weld("W1"), weld("W2")] };
+        assert_eq!(later.over(Some(left.clone())), Left { refs: vec![left_ref("b", "Adornee", None), left_ref("a", "Value", Some("W.Mid"))], joints: vec![weld("W1"), weld("W2")] });
+
+        let decl = |id: &str| UnitDecl { id: id.into(), path: format!("Workspace.{id}"), class: "Model".into(), owned: true, note: None };
+        let units = ["board", "shelf"].map(|id| LandUnit { decl: decl(id), file: String::new(), refs_file: String::new(), joints_file: String::new(), blob: Some("b".into()), refs: vec![], joints: vec![] });
+        let stamp = |id: &str, left: Option<Left>| (id.to_string(), Stamp { path: format!("Workspace.{id}"), blob: "b".into(), fp: "f".into(), sha: "s".into(), refs: Some(vec![]), left, settled: None, live: vec![] });
+        let stamps: Stamps = [stamp("board", Some(left)), stamp("shelf", None)].into();
+        let rec = next_record(None, &owned(Value::Null), &stamps);
+        assert_eq!(rec["world"]["units"]["board"]["left"]["refs"][1], json!({"instance": "b", "property": "Adornee"}));
+        assert_eq!(rec["world"]["units"]["shelf"].get("left"), None);
+        let read = stamps_of(Some(&rec.to_string()));
+        assert_eq!(read, stamps);
+        assert_eq!(pending(&units, &read, None, None).iter().map(|o| o.decl.id.as_str()).collect::<Vec<_>>(), ["board"]);
+    }
+
     #[test]
     fn adopt_stamps_one_unit_and_keeps_the_rest_of_the_record() {
         let read = newer_gates_record();
         let mut rec = read.clone();
-        let crate_ = Stamp { path: "Workspace.Crate".into(), blob: "c".into(), fp: "f".into(), sha: "a".into(), refs: None, settled: None, live: vec![] };
+        let crate_ = Stamp { path: "Workspace.Crate".into(), blob: "c".into(), fp: "f".into(), sha: "a".into(), refs: None, left: None, settled: None, live: vec![] };
         put_stamp(&mut rec, "crate", &crate_);
         assert_eq!(rec["world"]["units"]["crate"]["blob"], "c");
         assert_eq!(rec["world"]["units"]["shelf"], read["world"]["units"]["shelf"]);
@@ -2192,7 +2387,7 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         let lu = |id: &str, blob: &str| LandUnit { decl: decl(id), file: format!("world/units/{id}.rbxm"), refs_file: String::new(), joints_file: String::new(), blob: Some(blob.into()), refs: vec![], joints: vec![] };
         let units = vec![lu("a", "b1"), lu("b", "b2")];
         let mut stamps = Stamps::new();
-        stamps.insert("a".into(), Stamp { path: "Workspace.a".into(), blob: "b1".into(), fp: "f".into(), sha: "s".into(), refs: None, settled: None, live: vec![] });
+        stamps.insert("a".into(), Stamp { path: "Workspace.a".into(), blob: "b1".into(), fp: "f".into(), sha: "s".into(), refs: None, left: None, settled: None, live: vec![] });
         let ids = |v: Vec<&LandUnit>| v.iter().map(|o| o.decl.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(pending(&units, &stamps, None, None)), vec!["b"]);
         assert_eq!(ids(pending(&units, &stamps, Some(&[]), None)), vec!["a", "b"]);

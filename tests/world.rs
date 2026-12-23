@@ -195,6 +195,8 @@ struct Place {
     stamps: BTreeMap<String, String>,
     /// GateIds of instances destroyed by replaces, for re-pointing references to them.
     gone: HashMap<Ref, String>,
+    /// As the plugin's `walk.now`: what a land's replace put in an instance's place.
+    now: HashMap<Ref, Ref>,
     /// Run once at the next apply job, before its checks: a person editing between gate's read
     /// and its write.
     before_apply: Vec<Hook>,
@@ -396,12 +398,56 @@ fn outside_refs(dom: &WeakDom, root: Ref) -> Vec<Value> {
     out
 }
 
+/// The instance a reference names, none when it is empty.
+fn ref_of(dom: &WeakDom, r: Ref, prop: &str) -> Ref {
+    match dom.get_by_ref(r).unwrap().properties.get(&ustr(prop)) {
+        Some(Variant::Ref(t)) => *t,
+        _ => Ref::none(),
+    }
+}
+
+/// As the plugin's `RefWalk.outside`: the path of what a reference names outside the unit at `root`.
+fn outside(dom: &WeakDom, root: Ref, t: Ref) -> Option<String> {
+    let mut at = dom.get_by_ref(t)?;
+    while at.referent() != root {
+        match dom.get_by_ref(at.parent()) {
+            Some(up) => at = up,
+            None => return Some(path_of(dom, t)),
+        }
+    }
+    None
+}
+
+/// As the plugin's `RefWalk.before`: (what a checked reference names before the job's first write,
+/// whether the plan read it so), by holder and property.
+type Before = HashMap<(Ref, String), (Ref, bool)>;
+
+fn refs_before(p: &Place, units: &[Value]) -> Before {
+    let mut was = Before::new();
+    for u in units {
+        let id = u["id"].as_str().unwrap();
+        let Some(root) = p.unit_root(id).first().copied() else { continue };
+        let ids = by_gid(&p.dom, root);
+        for x in u["refs"].as_array().into_iter().flatten().filter(|x| x["check"] == true) {
+            let prop = x["property"].as_str().unwrap();
+            let Some(&h) = ids.get(x["instance"].as_str().unwrap()) else { continue };
+            let cur = ref_of(&p.dom, h, prop);
+            // (the plugin tells one the code push took away by its name, which is gone here)
+            let gone = cur.is_some() && p.dom.get_by_ref(cur).is_none();
+            let same = outside(&p.dom, root, cur).as_deref() == x["expect"].as_str() || (gone && x["expect"].is_string());
+            was.insert((h, prop.to_string()), (cur, same));
+        }
+    }
+    was
+}
+
 /// The plugin after an insert or replace: points the unit's outside references again; the ones
 /// it can't are warnings. A merge's `check` ones are compare-and-swaps against `expect` (none:
-/// empty); one a person re-pointed is left and returned as contended. No `target` clears it.
-fn point_refs(dom: &mut WeakDom, root: Ref, refs: &Value, only_broken: bool) -> (Vec<String>, Vec<Value>) {
+/// empty): one that no longer names what it did `before` the job's first write, or what the job's
+/// replace put there (`replaced`), is a person's, left and returned as contended. No `target`
+/// clears it.
+fn point_refs(dom: &mut WeakDom, root: Ref, refs: &Value, only_broken: bool, before: &Before, replaced: &HashMap<Ref, Ref>) -> (Vec<String>, Vec<Value>) {
     let ids = by_gid(dom, root);
-    let inside: HashSet<Ref> = subtree(dom, root).into_iter().collect();
     let mut warnings = vec![];
     let mut contended = vec![];
     for x in refs.as_array().into_iter().flatten() {
@@ -425,12 +471,20 @@ fn point_refs(dom: &mut WeakDom, root: Ref, refs: &Value, only_broken: bool) -> 
             }
         }
         if x["check"] == true {
-            let now = match dom.get_by_ref(h).unwrap().properties.get(&ustr(prop)) {
-                Some(Variant::Ref(t)) if t.is_some() && !inside.contains(t) && dom.get_by_ref(*t).is_some() => Some(path_of(dom, *t)),
-                _ => None,
-            };
-            if now.as_deref() != x["expect"].as_str() {
-                contended.push(json!({"instance": inst, "property": prop, "path": path_of(dom, h), "ours": target.unwrap_or("(empty)"), "now": now.unwrap_or("(empty)".into())}));
+            let cur = ref_of(dom, h, prop);
+            let main = target.map_or(Some(Ref::none()), |t| resolve_path(dom, t));
+            let edited = Some(cur) != main
+                && match before.get(&(h, prop.to_string())) {
+                    Some((was, same)) => !(*same && (cur == *was || replaced.get(was) == Some(&cur))),
+                    None => outside(dom, root, cur).as_deref() != x["expect"].as_str(),
+                };
+            if edited {
+                let now = match dom.get_by_ref(cur) {
+                    _ if cur.is_none() => "(empty)".into(),
+                    None => "(gone)".into(),
+                    Some(_) => path_of(dom, cur),
+                };
+                contended.push(json!({"instance": inst, "property": prop, "path": path_of(dom, h), "ours": target.unwrap_or("(empty)"), "now": now}));
                 continue;
             }
         }
@@ -439,7 +493,7 @@ fn point_refs(dom: &mut WeakDom, root: Ref, refs: &Value, only_broken: bool) -> 
             continue;
         };
         let Some(t) = resolve_path(dom, target) else {
-            warnings.push(format!("{}.{prop}: {target} isn't in the place, so it stays empty", path_of(dom, h)));
+            warnings.push(format!("{}.{prop}: {target} isn't in the place, so it stays as it is", path_of(dom, h)));
             continue;
         };
         dom.get_by_ref_mut(h).unwrap().properties.insert(ustr(prop), Variant::Ref(t));
@@ -625,8 +679,10 @@ fn restore_joints(dom: &mut WeakDom, root: Ref, joints: &Value) -> Vec<String> {
                 resolve_path(dom, x)
             }
         };
-        let (Some(p0), Some(p1)) = (part(j["part0"].as_str().unwrap()), part(j["part1"].as_str().unwrap())) else {
-            warnings.push(format!("{name}: a part isn't in the place, so the joint wasn't made"));
+        let parts = [j["part0"].as_str().unwrap(), j["part1"].as_str().unwrap()];
+        let (Some(p0), Some(p1)) = (part(parts[0]), part(parts[1])) else {
+            let gone = parts[usize::from(part(parts[0]).is_some())];
+            warnings.push(format!("{}.{name}: {gone} isn't in the place, so the joint wasn't made", path_of(dom, parent)));
             continue;
         };
         let none = |_: &str| None;
@@ -823,6 +879,7 @@ impl Place {
             dom,
             stamps: BTreeMap::new(),
             gone: HashMap::new(),
+            now: HashMap::new(),
             before_apply: vec![],
             lose_apply: false,
             after_write: vec![],
@@ -1155,7 +1212,7 @@ impl Place {
     }
 
     /// References that point outside the dom (into a file's tree, or at a replaced instance)
-    /// go to the instance with the same GateId.
+    /// go to the instance with the same GateId; without one they stay as they are, as in Studio.
     fn repoint(&mut self, root: Ref, file: Option<&WeakDom>) {
         let live = by_gid(&self.dom, root);
         for r in subtree(&self.dom, root) {
@@ -1172,7 +1229,7 @@ impl Place {
                 .collect();
             for (k, t) in props {
                 let g = self.gone.get(&t).cloned().or_else(|| file.and_then(|f| f.get_by_ref(t).and_then(|_| gid_of(f, t))));
-                let to = g.and_then(|g| live.get(&g).copied()).unwrap_or(Ref::none());
+                let Some(to) = g.and_then(|g| live.get(&g).copied()) else { continue };
                 self.dom.get_by_ref_mut(r).unwrap().properties.insert(k, Variant::Ref(to));
             }
         }
@@ -1247,6 +1304,7 @@ impl Place {
                                     self.dom.get_by_ref_mut(d).unwrap().properties.insert(k, Variant::Ref(new));
                                 }
                             }
+                            self.now.insert(inst, new);
                         }
                         self.gone.insert(inst, gid.to_string());
                         self.dom.destroy(inst);
@@ -1434,6 +1492,7 @@ struct JobCx<'a> {
     /// the lease is the place's.
     attrs: Option<&'a Attrs>,
     lease: &'a Value,
+    before: Before,
 }
 
 /// As the plugin's `RefWalk.lostMark`: whether what stands at the path of a unit nothing is marked
@@ -1826,7 +1885,8 @@ fn point(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     let root = st.root.unwrap();
     let mut p = cx.place.lock().unwrap();
     let mut w = if st.refs_only { vec![] } else { restore_joints(&mut p.dom, root, &u["joints"]) };
-    let (pw, contended) = point_refs(&mut p.dom, root, &u["refs"], st.refs_only);
+    let Place { dom, now, .. } = &mut *p;
+    let (pw, contended) = point_refs(dom, root, &u["refs"], st.refs_only, &cx.before, now);
     w.extend(pw);
     r["refWarnings"] = json!(w);
     if !contended.is_empty() {
@@ -1983,7 +2043,8 @@ fn world_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place
     }
     let mut states: Vec<UnitState> = units.iter().map(|_| UnitState::default()).collect();
     let live = w.get("live").filter(|l| shared && l.is_object());
-    let cx = JobCx { base, session, job, kind, place, shared, live, attrs, lease: &w["lease"] };
+    let before = refs_before(&place.lock().unwrap(), units);
+    let cx = JobCx { base, session, job, kind, place, shared, live, attrs, lease: &w["lease"], before };
     let mut results: Vec<Value> = units.iter().zip(states.iter_mut()).map(|(u, st)| world_unit(&cx, u, st)).collect();
     // (the plugin waits the settle here, and again after held removals: the fake's Studio does
     // what it does at once, in `apply_ops`)
@@ -3193,10 +3254,7 @@ fn world_units(v: &Value) -> &Vec<Value> {
 }
 
 fn ref_prop(p: &Place, path: &str, prop: &str) -> Ref {
-    match p.dom.get_by_ref(p.at(path)).unwrap().properties.get(&ustr(prop)) {
-        Some(Variant::Ref(r)) => *r,
-        _ => Ref::none(),
-    }
+    ref_of(&p.dom, p.at(path), prop)
 }
 
 fn p_at(p: &Mutex<Place>, path: &str) -> Ref {
@@ -4963,6 +5021,392 @@ fn references_out_of_a_unit_land_as_compare_and_swaps_and_clear() {
     assert_eq!(record(&attrs)["world"]["units"]["shelf"]["refs"], json!([]), "{v}");
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
     assert_eq!((code, world_units(&v).len()), (0, 0), "{v}");
+}
+
+/// Main points references elsewhere, and what they pointed at changes in the same land: with the
+/// code, or with another unit. Nobody's edit, so nothing clashes and nothing is left for later.
+#[test]
+fn a_reference_whose_old_target_goes_in_the_same_land_is_no_clash() {
+    let home = temp_home("land-refs-old-target");
+    let (repo, r, copy, shared, _attrs, _pa, _ps) = landed_wall(&home);
+    let at = |path: &str| p_at(&shared, path);
+    let named = |path: &str, prop: &str| ref_prop(&shared.lock().unwrap(), path, prop);
+    let merged = |v: &Value, id: &str| unit_state(v, id)["state"] == "merged" && unit_state(v, id)["contended"].is_null();
+    let pulled = |units: &[&str], what: &str| {
+        let (code, v, _) = cli(&r, &repo, &[&["world", "pull"], units].concat());
+        assert_eq!(code, 0, "{v}");
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", what]);
+    };
+    // the wall goes on another generator, and the old one's module leaves with the code push
+    let new = p_at(&copy, "ReplicatedStorage.Generators.New");
+    copy.lock().unwrap().set("Workspace.Shelf.Wall", "Generator", Variant::Ref(new));
+    pulled(&["shelf"], "wall on the new generator");
+    shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| {
+        let old = p.at("ReplicatedStorage.Generators.Old");
+        p.dom.destroy(old);
+    }));
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, merged(&v, "shelf")), (0, true), "{v}");
+    assert_eq!(named("Workspace.Shelf.Wall", "Generator"), at("ReplicatedStorage.Generators.New"));
+
+    // the board's link names the shelf's sign; main has it name a new part there instead, and the
+    // sign goes to another path, or is replaced (`board` is written before `shelf`)
+    add_board(&r, &repo, &copy);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "board")["state"].as_str()), (0, Some("inserted")), "{v}");
+    let mut from = "Workspace.Shelf.Sign".to_string();
+    for (n, what) in ["renamed", "moved", "replaced"].into_iter().enumerate() {
+        assert_eq!(named("Workspace.Board.Link", "Value"), at(&from), "{what}");
+        let to = {
+            let mut p = copy.lock().unwrap();
+            let old = p.at(&from);
+            let (wall, shelf) = (p.at("Workspace.Shelf.Wall"), p.at("Workspace.Shelf"));
+            match what {
+                "renamed" => p.dom.get_by_ref_mut(old).unwrap().name = "OldSign".into(),
+                "moved" => p.dom.transfer_within(old, wall),
+                // (only a replace delivers another class)
+                _ => p.dom.get_by_ref_mut(old).unwrap().class = ustr("WedgePart"),
+            }
+            let to = p.dom.insert(shelf, part(&format!("Next{n}"), [n as f32, 9.0, 0.0], [10, 20, 30]));
+            p.set("Workspace.Board.Link", "Value", Variant::Ref(to));
+            path_of(&p.dom, to)
+        };
+        pulled(&["shelf", "board"], what);
+        let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+        assert_eq!((code, merged(&v, "board"), merged(&v, "shelf")), (0, true, true), "{what}: {v}");
+        assert_eq!(named("Workspace.Board.Link", "Value"), at(&to), "{what}");
+        from = to;
+    }
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v).len()), (0, 0), "{v}");
+}
+
+/// A landed shelf and, in the copy and on main, a board that needs it: what it holds beside
+/// [`add_board`]'s is a `Mark` on the sign.
+#[allow(clippy::type_complexity)]
+fn shelf_and_board(home: &Path) -> (PathBuf, Running, Arc<Mutex<Place>>, Arc<Mutex<Place>>, Attrs, Plugin, Plugin) {
+    let (repo, r, copy, pa) = owned_shelf(home);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!(code, 0, "{v}");
+    add_board(&r, &repo, &copy);
+    in_copy(&r, &repo, &copy, "mark", |p| {
+        let (board, sign) = (p.at("Workspace.Board"), p.at("Workspace.Shelf.Sign"));
+        p.dom.insert(board, InstanceBuilder::new("SelectionBox").with_name("Mark").with_property("Adornee", sign));
+    });
+    (repo, r, copy, shared, attrs, pa, ps)
+}
+
+/// `edit` in the copy, both units pulled and committed.
+fn in_copy(r: &Running, repo: &Path, copy: &Mutex<Place>, what: &str, edit: impl FnOnce(&mut Place)) {
+    edit(&mut copy.lock().unwrap());
+    let (code, v, _) = cli(r, repo, &["world", "pull", "shelf", "board"]);
+    assert_eq!(code, 0, "{what}: {v}");
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", what]);
+}
+
+/// Main adds a part `Next<n>` to the shelf, and `edit` has the board need it: its path.
+fn board_needs(r: &Running, repo: &Path, copy: &Mutex<Place>, n: usize, edit: impl FnOnce(&mut Place, Ref)) -> String {
+    in_copy(r, repo, copy, &format!("next {n}"), |p| {
+        let shelf = p.at("Workspace.Shelf");
+        let to = p.dom.insert(shelf, part(&format!("Next{n}"), [n as f32, 9.0, 0.0], [10, 20, 30]));
+        edit(p, to);
+        p.set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(n as u8, 0, 0)));
+    });
+    format!("Workspace.Shelf.Next{n}")
+}
+
+/// `gate land --partial` with `args` while a person's clash keeps the shelf out: the board's row.
+fn land_without_shelf(r: &Running, repo: &Path, shared: &Mutex<Place>, args: &[&str]) -> Value {
+    let was = sign_color(shared);
+    shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(99, 0, 0)));
+    let (code, v, _) = land(r, repo, "PC-A", &[&["--partial"], args].concat());
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
+    shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", was);
+    unit_state(&v, "board").clone()
+}
+
+/// The path of what a reference names, `(gone)` when that was destroyed.
+fn names(p: &Mutex<Place>, path: &str, prop: &str) -> Option<String> {
+    let p = p.lock().unwrap();
+    let t = ref_prop(&p, path, prop);
+    t.is_some().then(|| if p.dom.get_by_ref(t).is_some() { path_of(&p.dom, t) } else { "(gone)".into() })
+}
+
+/// Another class for the board's mark: a land replaces it, and the new one comes with no reference.
+fn swap_mark(p: &mut Place) {
+    let mark = p.at("Workspace.Board.Mark");
+    let i = p.dom.get_by_ref_mut(mark).unwrap();
+    i.class = ustr(if i.class == "Highlight" { "SelectionBox" } else { "Highlight" });
+}
+
+/// What a reference or a weld names comes with a unit that doesn't go in, or goes in after the one
+/// that needs it: that one's stamp says what it lacks, and the next land finishes it.
+#[test]
+fn a_reference_to_what_isnt_in_yet_is_pointed_by_the_next_land() {
+    let home = temp_home("land-refs-not-in");
+    let (repo, r, copy, shared, attrs, _pa, _ps) = shelf_and_board(&home);
+    let stamp = || record(&attrs)["world"]["units"]["board"].clone();
+    let welds = || {
+        let p = shared.lock().unwrap();
+        resolve_path(&p.dom, "Workspace.Board.Plank").map_or(0, |plank| p.dom.get_by_ref(plank).unwrap().children().len())
+    };
+    let mut link = None;
+    for (n, case) in ["new unit", "in place", "after a second job", "contended"].into_iter().enumerate() {
+        let next = board_needs(&r, &repo, &copy, n, |p, to| {
+            let (plank, sign) = (p.at("Workspace.Board.Plank"), p.at("Workspace.Shelf.Sign"));
+            p.dom.insert(plank, InstanceBuilder::new("Weld").with_name(format!("Weld{n}")).with_property("Part0", plank).with_property("Part1", to));
+            p.set("Workspace.Board.Mark", "Adornee", Variant::Ref(to));
+            swap_mark(p);
+            p.set("Workspace.Board.Link", "Value", Variant::Ref(if case == "contended" { sign } else { to }));
+        });
+        let old = stamp();
+        let board = if case == "after a second job" {
+            // the shelf changes between gate's read and its write, so it goes in after the board
+            shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| p.set("Workspace.Shelf.Sign", "Transparency", Variant::Float32(0.5))));
+            let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+            assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("merged")), "{v}");
+            assert!(v["error"].as_str().unwrap().ends_with("the next land finishes the unfinished"), "{v}");
+            unit_state(&v, "board").clone()
+        } else {
+            if case == "contended" {
+                shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| {
+                    let shelf = p.at("Workspace.Shelf");
+                    p.set("Workspace.Board.Link", "Value", Variant::Ref(shelf));
+                }));
+            }
+            land_without_shelf(&r, &repo, &shared, &[])
+        };
+        let mut lacks = vec![
+            format!("Board.Mark.Adornee couldn't be pointed at {next} (unit shelf wasn't in yet)"),
+            format!("Board.Plank.Weld{n} couldn't be joined to {next} (unit shelf wasn't in yet)"),
+        ];
+        let mut stamped = stamp();
+        let left = stamped["left"].take();
+        stamped.as_object_mut().unwrap().remove("left");
+        if case == "contended" {
+            // (its old stamp stays, but for what the place holds in the new mark)
+            assert_eq!((board["state"].as_str(), &stamped), (Some("contended"), &old), "{case}: {board}");
+            let was = p_at(&shared, link.as_deref().unwrap());
+            shared.lock().unwrap().set("Workspace.Board.Link", "Value", Variant::Ref(was));
+        } else {
+            lacks.insert(0, format!("Board.Link.Value couldn't be pointed at {next} (unit shelf wasn't in yet)"));
+            let landed = if n == 0 { "inserted" } else { "merged" };
+            assert_eq!((board["state"].as_str(), board["landed"].as_str(), stamped["sha"].as_str()), (Some("unfinished"), Some(landed), Some(git(&repo, &["rev-parse", "HEAD"]).trim())), "{case}: {board}");
+            assert!(board["error"].as_str().unwrap().contains(" (unit shelf wasn't in yet), and 2 more (under left)"), "{case}: {board}");
+        }
+        let mut said: Vec<&str> = board["left"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        said.sort_unstable();
+        assert_eq!(said, lacks, "{case}: {board}");
+        assert_eq!((left["refs"].as_array().unwrap().len(), left["joints"].as_array().unwrap().len()), (lacks.len() - 1, 1), "{case}: {left}");
+        assert_eq!((names(&shared, "Workspace.Board.Link", "Value"), names(&shared, "Workspace.Board.Mark", "Adornee"), welds()), (link.clone(), None, n), "{case}");
+
+        let (code, v, _) = land(&r, &repo, "PC-A", &["--dry-run"]);
+        let finishes = unit_state(&v, "board")["finishes"].as_array().unwrap_or_else(|| panic!("{case}: {v}")).len();
+        assert_eq!((code, finishes), (0, lacks.len()), "{case}: {v}");
+        let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+        assert_eq!((code, unit_state(&v, "board")["state"].as_str(), stamp()["left"].is_null()), (0, Some("merged"), true), "{case}: {v}");
+        link = Some(if case == "contended" { "Workspace.Shelf.Sign".into() } else { next.clone() });
+        assert_eq!((names(&shared, "Workspace.Board.Link", "Value"), names(&shared, "Workspace.Board.Mark", "Adornee"), welds()), (link.clone(), Some(next), n + 1), "{case}: {v}");
+        let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+        assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{case}: {v}");
+    }
+}
+
+/// What a person does to a unit a land left unfinished is theirs, as after any other land.
+#[test]
+fn a_persons_edit_to_an_unfinished_unit_stays() {
+    let home = temp_home("land-unfinished-edits");
+    let (repo, r, copy, shared, attrs, _pa, _ps) = shelf_and_board(&home);
+    let link = || names(&shared, "Workspace.Board.Link", "Value");
+    for (n, case) in ["recoloured", "pointed elsewhere", "mark cleared", "deleted", "dropped by main"].into_iter().enumerate() {
+        let next = board_needs(&r, &repo, &copy, n, |p, to| {
+            p.set("Workspace.Board.Link", "Value", Variant::Ref(to));
+            if case == "mark cleared" {
+                swap_mark(p);
+            }
+        });
+        let board = land_without_shelf(&r, &repo, &shared, &[]);
+        assert_eq!(board["state"], "unfinished", "{case}: {board}");
+        // (cleared the round before; that board is deleted and comes back whole)
+        assert_eq!(names(&shared, "Workspace.Board.Mark", "Adornee").as_deref(), (case != "deleted").then_some("Workspace.Shelf.Sign"), "{case}");
+        let theirs = Variant::Color3uint8(Color3uint8::new(7, 7, 7));
+        {
+            let mut p = shared.lock().unwrap();
+            let (board, sign) = (p.at("Workspace.Board"), p.at("Workspace.Shelf.Sign"));
+            match case {
+                "recoloured" => p.set("Workspace.Board.Plank", "Color", theirs.clone()),
+                "pointed elsewhere" => p.set("Workspace.Board.Link", "Value", Variant::Ref(sign)),
+                "mark cleared" => p.set("Workspace.Board.Mark", "Adornee", Variant::Ref(Ref::none())),
+                "deleted" => p.dom.destroy(board),
+                _ => {}
+            }
+        }
+        if case == "dropped by main" {
+            let decl = std::fs::read_to_string(repo.join("world/units.json")).unwrap();
+            let mut units: Vec<Value> = serde_json::from_str(&decl).unwrap();
+            units.retain(|u| u["id"] != "board");
+            std::fs::write(repo.join("world/units.json"), serde_json::to_string_pretty(&units).unwrap()).unwrap();
+            git(&repo, &["rm", "-q", "world/units/board.rbxm", "world/units/board.refs.json"]);
+            git(&repo, &["commit", "-qam", case]);
+            // nobody's edit: the link names what it did before that land
+            let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+            let row = &v["world"]["retirements"][0];
+            assert_eq!((code, row["status"].as_str(), row["reason"].as_str()), (2, Some("unchanged"), Some("choose --preserve-unit board or --remove-unit board")), "{v}");
+            break;
+        }
+        let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+        let board = unit_state(&v, "board");
+        if case == "pointed elsewhere" {
+            // main and the person both want something else than what was there
+            let clash = &board["conflicts"][0];
+            assert_eq!((code, board["state"].as_str(), clash["ours"].as_str(), clash["live"].as_str()), (2, Some("refused"), Some(next.as_str()), Some("Workspace.Shelf.Sign")), "{v}");
+            let (code, v, _) = land(&r, &repo, "PC-A", &["--take-ours", &format!("board/{}.Value", clash["gid"].as_str().unwrap())]);
+            assert_eq!((code, link()), (0, Some(next)), "{v}");
+        } else if case == "deleted" {
+            assert_eq!((code, board["state"].as_str(), resolve_path(&shared.lock().unwrap().dom, "Workspace.Board").is_none()), (0, Some("deleted"), true), "{v}");
+            let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+            assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+            let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "board"]);
+            assert_eq!((code, link()), (0, Some(next)), "{v}");
+        } else {
+            assert_eq!((code, board["state"].as_str(), link()), (0, Some("merged"), Some(next)), "{case}: {v}");
+        }
+        if case == "mark cleared" {
+            assert_eq!(names(&shared, "Workspace.Board.Mark", "Adornee"), None, "{v}");
+        }
+        assert!(record(&attrs)["world"]["units"]["board"]["left"].is_null(), "{case}");
+        if n < 3 {
+            assert_eq!(prop_at(&shared, "Workspace.Board.Plank", "Color"), Some(theirs), "{case}: {v}");
+        }
+    }
+}
+
+/// `--replace` brings a unit back before the one it needs: the land that brings that one finishes it.
+#[test]
+fn a_unit_brought_back_before_the_one_it_needs_is_finished_later() {
+    let home = temp_home("land-back-first");
+    let (repo, r, copy, shared, _attrs, _pa, _ps) = shelf_and_board(&home);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!(code, 0, "{v}");
+    sign_change(&r, &repo, &copy, [1, 2, 3]);
+    {
+        let mut p = shared.lock().unwrap();
+        for path in ["Workspace.Board", "Workspace.Shelf"] {
+            let gone = p.at(path);
+            p.dom.destroy(gone);
+        }
+    }
+    let link = || names(&shared, "Workspace.Board.Link", "Value");
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--partial", "--replace", "board"]);
+    assert_eq!((code, unit_state(&v, "board")["state"].as_str(), unit_state(&v, "shelf")["state"].as_str(), link()), (2, Some("unfinished"), Some("refused"), None), "{v}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
+    assert_eq!((code, unit_state(&v, "board")["state"].as_str(), link().as_deref()), (0, Some("merged"), Some("Workspace.Shelf.Sign")), "{v}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+}
+
+/// `--replace` finishes a unit that lacks only a weld, though its content is main's already.
+#[test]
+fn a_replace_brings_the_weld_a_land_left_out() {
+    let home = temp_home("land-replace-weld");
+    let (repo, r, copy, shared, attrs, _pa, _ps) = shelf_and_board(&home);
+    let next = board_needs(&r, &repo, &copy, 0, |p, to| {
+        let plank = p.at("Workspace.Board.Plank");
+        p.dom.insert(plank, InstanceBuilder::new("Weld").with_name("Weld").with_property("Part0", plank).with_property("Part1", to));
+    });
+    let board = land_without_shelf(&r, &repo, &shared, &[]);
+    let lacks = json!([format!("Board.Plank.Weld couldn't be joined to {next} (unit shelf wasn't in yet)")]);
+    assert_eq!((&board["state"], &board["left"]), (&json!("unfinished"), &lacks), "{board}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "board"]);
+    assert_eq!((code, unit_state(&v, "board")["state"].as_str()), (0, Some("replaced")), "{v}");
+    assert_eq!(names(&shared, "Workspace.Board.Plank.Weld", "Part1"), Some(next), "{v}");
+    assert!(record(&attrs)["world"]["units"]["board"]["left"].is_null());
+}
+
+/// What the reference named until now goes by another name in the same land: the next land merges
+/// from what the place holds, which main never had there.
+#[test]
+fn an_unfinished_reference_merges_from_what_the_place_holds() {
+    let home = temp_home("land-left-base");
+    let (repo, r, copy, shared, attrs, _pa, _ps) = shelf_and_board(&home);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!(code, 0, "{v}");
+    {
+        let mut p = copy.lock().unwrap();
+        let ws = p.at("Workspace");
+        p.dom.insert(ws, InstanceBuilder::new("Model").with_name("Fence"));
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Fence", "--owned"]);
+    assert_eq!(code, 0, "{v}");
+    {
+        let mut p = copy.lock().unwrap();
+        let (fence, sign) = (p.at("Workspace.Fence"), p.at("Workspace.Shelf.Sign"));
+        let post = p.dom.insert(fence, part("Gatepost", [9.0, 0.5, 0.0], [10, 10, 10]));
+        p.dom.get_by_ref_mut(sign).unwrap().name = "Pole".into();
+        p.set("Workspace.Board.Link", "Value", Variant::Ref(post));
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "fence"]);
+    assert_eq!(code, 0, "{v}");
+    in_copy(&r, &repo, &copy, "fence", |_| {});
+    // (something else stands where the fence goes)
+    let other = {
+        let mut p = shared.lock().unwrap();
+        let ws = p.at("Workspace");
+        p.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Fence"))
+    };
+    let link = || names(&shared, "Workspace.Board.Link", "Value");
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--partial"]);
+    let state = |id: &str| unit_state(&v, id)["state"].as_str().unwrap();
+    assert_eq!((code, state("board"), state("shelf"), state("fence"), link().as_deref()), (2, "unfinished", "merged", "refused", Some("Workspace.Shelf.Pole")), "{v}");
+    let left = record(&attrs)["world"]["units"]["board"]["left"].clone();
+    assert_eq!((left["refs"][0]["target"].as_str(), left["joints"].is_null()), (Some("Workspace.Shelf.Pole"), true), "{left}");
+    shared.lock().unwrap().dom.destroy(other);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "board")["state"].as_str(), link().as_deref()), (0, Some("merged"), Some("Workspace.Fence.Gatepost")), "{v}");
+}
+
+/// Nothing says a land left something undone where a person cleared it: it stays cleared, in what
+/// main took from them and in a unit without a stamp at its path.
+#[test]
+fn what_a_person_cleared_stays_cleared() {
+    let home = temp_home("land-cleared");
+    let (repo, r, copy, shared, _attrs, _pa, _ps) = shelf_and_board(&home);
+    in_copy(&r, &repo, &copy, "weld", |p| {
+        let (plank, sign) = (p.at("Workspace.Board.Plank"), p.at("Workspace.Shelf.Sign"));
+        p.dom.insert(plank, InstanceBuilder::new("Weld").with_name("Weld").with_property("Part0", plank).with_property("Part1", sign));
+    });
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, names(&shared, "Workspace.Board.Mark", "Adornee").as_deref()), (0, Some("Workspace.Shelf.Sign")), "{v}");
+    // main takes the mark they made in place of its own; meanwhile they cleared it
+    swap_mark(&mut shared.lock().unwrap());
+    let (code, v, _) = cli_env(&r, &repo, &["world", "pull", "board", "--from", "shared"], &[("GATE_MACHINE", "PC-A")]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "their mark"]);
+    shared.lock().unwrap().set("Workspace.Board.Mark", "Adornee", Variant::Ref(Ref::none()));
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "board")["state"].as_str(), names(&shared, "Workspace.Board.Mark", "Adornee")), (0, Some("alreadyThere"), None), "{v}");
+    // they move the board, with its link cleared and its weld gone, and main declares it there
+    {
+        let mut p = shared.lock().unwrap();
+        p.set("Workspace.Board.Link", "Value", Variant::Ref(Ref::none()));
+        let (ws, board, weld) = (p.at("Workspace"), p.at("Workspace.Board"), p.at("Workspace.Board.Plank.Weld"));
+        p.dom.destroy(weld);
+        let zone = p.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Zone"));
+        p.dom.transfer_within(board, zone);
+    }
+    let decl = std::fs::read_to_string(repo.join("world/units.json")).unwrap();
+    std::fs::write(repo.join("world/units.json"), decl.replace("Workspace.Board", "Workspace.Zone.Board")).unwrap();
+    git(&repo, &["commit", "-qam", "moved"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "board")["state"].as_str(), names(&shared, "Workspace.Zone.Board.Link", "Value")), (0, Some("alreadyThere"), None), "{v}");
+    assert!(resolve_path(&shared.lock().unwrap().dom, "Workspace.Zone.Board.Plank.Weld").is_none(), "{v}");
 }
 
 // ---------------------------------------------------------------------------------------------

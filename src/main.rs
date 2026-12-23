@@ -1735,7 +1735,7 @@ fn world_adopt_shared(ctx: &gate::world::cli::Ctx, id: &str, place: Option<u64>,
     let mut refs: Vec<gate::world::files::OutRef> = serde_json::from_value(u["refs"].clone()).unwrap_or_default();
     refs.sort_by(|a, b| (&a.instance, &a.property).cmp(&(&b.instance, &b.property)));
     let text = |k: &str| u[k].as_str().map(String::from);
-    let stamp = gate::world::land::Stamp { path: decl_path, blob, fp: text("fp").unwrap_or_default(), sha: sha.clone(), refs: Some(refs), settled: text("settled"), live: vec![] };
+    let stamp = gate::world::land::Stamp { path: decl_path, blob, fp: text("fp").unwrap_or_default(), sha: sha.clone(), refs: Some(refs), left: None, settled: text("settled"), live: vec![] };
     // patched as read: everything but this stamp passes through (a newer gate's fields too)
     gate::world::land::put_stamp(&mut rec, id, &stamp);
     let terrain_warning = gate::world::land::terrain_gate_warning(place, Some(&rec), a.min_gate.as_deref());
@@ -2560,7 +2560,7 @@ fn regen_wait_ms() -> u64 {
 /// Whether a land wrote into the place: code ops applied, or world units written.
 fn land_wrote(merged: &Value) -> bool {
     let written = |u: &Value| {
-        matches!(u["state"].as_str(), Some("inserted" | "replaced" | "merged" | "unstamped" | "changedDuringLand" | "contended" | "unknown")) || u["applied"].as_u64().unwrap_or(0) > 0
+        matches!(u["state"].as_str(), Some("inserted" | "replaced" | "merged" | "unstamped" | "unfinished" | "changedDuringLand" | "contended" | "unknown")) || u["applied"].as_u64().unwrap_or(0) > 0
     };
     merged["applied"].as_u64().unwrap_or(0) > 0 || merged["world"]["units"].as_array().into_iter().flatten().any(written)
 }
@@ -3596,17 +3596,25 @@ fn land(a: &LandArgs) {
         land_end(jm, merged, 1, Some(&why), started);
     }
     if world_code != 0 {
-        let n = merged["world"]["units"].as_array().into_iter().flatten().filter(|u| matches!(u["state"].as_str(), Some("refused" | "notApplied" | "unstamped" | "changedDuringLand" | "contended"))).count();
+        let count = |states: &[&str]| merged["world"]["units"].as_array().into_iter().flatten().filter(|u| u["state"].as_str().is_some_and(|s| states.contains(&s))).count();
+        let unfinished = count(&["unfinished"]);
+        let n = unfinished + count(&["refused", "notApplied", "unstamped", "changedDuringLand", "contended"]);
         let t = &merged["world"]["terrain"];
         let boxes = t["boxes"].as_array().into_iter().flatten().filter(|b| terrain_land::unclean(b["state"].as_str())).count();
         let left = WorldCount { units: n, boxes, slots: terrain_land::unclean(t["slots"]["state"].as_str()) };
+        let next = match (n - unfinished, unfinished) {
+            (0, 0) => "tries the ones not stamped again",
+            (_, 0) => "merges the ones not stamped again",
+            (0, _) if left.boxes == 0 && !left.slots => "finishes the unfinished",
+            (0, _) => "tries the ones not stamped again and finishes the unfinished",
+            (_, _) => "merges the ones not stamped again and finishes the unfinished",
+        };
         let why = format!(
-            "landed {} {}, but {} didn't land cleanly (listed above, {}, each with what to do); the next land {} the ones not stamped again{}",
+            "landed {} {}, but {} didn't land cleanly (listed above, {}, each with what to do); the next land {next}{}",
             a.branch,
             short(&main),
             left.counted(),
             left.listed(),
-            if n > 0 { "merges" } else { "tries" },
             not_settled.map(|s| format!(". Dropped units {s}")).unwrap_or_default(),
         );
         land_end(jm, merged, 2, Some(&why), started);

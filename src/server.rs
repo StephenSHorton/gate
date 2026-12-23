@@ -338,7 +338,8 @@
 //! - A merge's `refs` entries may lack `target` (clear the reference) and carry `check: true`
 //!   with `expect` (the path the plan read; absent: empty): a compare-and-swap. One that no longer
 //!   matches is left and reported in the unit's `refsContended: [{instance, property, path, ours,
-//!   now}]` (the land then marks the unit `contended`).
+//!   now}]` (the land then marks the unit `contended`); what the job itself did to the old target
+//!   is no such change. `now`: the path it names, `(empty)`, `<name> (gone)` or `(can't read it)`.
 //! - An `attr` removal in a merge may carry `afterRefs: true` (the land re-points that model's
 //!   `Generator`): the plugin runs it after the references, only if the Generator now points at
 //!   the land's target, and waits `settle` again before the read-back. Its result says
