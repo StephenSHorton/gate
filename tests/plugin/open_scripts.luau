@@ -262,6 +262,72 @@ do
 		end
 	end
 
+	-- the path a unit points at can hold something else once the waiting unit is in: main makes Post
+	-- anew under its name, or moves, renames or replaces the old one to make room. Pointed now, the
+	-- unit gets the old one, and the next land won't delete what something points at.
+	for case, x in {
+		["made anew"] = { { op = "delete", gid = "old", class = "Part", name = "Post", parent = "root" } },
+		["moved away"] = { { op = "move", gid = "old", parent = "shed", expect = "root" } },
+		["renamed"] = { { op = "set", gid = "old", prop = "Name", value = str("Pole"), expect = str("Post") } },
+		["replaced under another name"] = { { op = "replace", gid = "old", class = "MeshPart" } },
+	} do
+		local yard, yardUnit, opener = job("Yard", function(u, main)
+			local shed = make("Folder", "Shed", u, nil, { GateId = "shed" })
+			if not main then
+				make("Part", "Post", u, nil, { GateId = "old" })
+			elseif case == "moved away" then
+				make("Part", "Post", shed, nil, { GateId = "old" })
+			elseif case ~= "made anew" then
+				make(if case == "renamed" then "Part" else "MeshPart", "Pole", u, nil, { GateId = "old" })
+			end
+			if main then
+				make("Part", "Post", u, nil, { GateId = "new" })
+			end
+			return make("Script", "Opener", u, { Source = if main then "new" else "old" }, { GateId = "opener" })
+		end, { { op = "insert", gid = "new", parent = "root", class = "Part" }, { op = "replace", gid = "opener", class = "Script" }, x[1] })
+		local road, roadUnit, link = job("Road", function(u)
+			return make("ObjectValue", "Link", u, nil, { GateId = "link" })
+		end, {}, { { instance = "link", property = "Value", target = "Workspace.Yard.Post", check = true } })
+		OPEN_DOCS[opener] = {}
+		local r = runWorld("s", 1, { kind = "apply", shared = true, units = { road, yard } })
+		check(r[1].error == "Workspace.Yard.Post comes with unit Yard, which waits: " .. tostring(r[2].error), case .. ": what points at its path waits too (" .. said(r[1]) .. ")")
+		check(link.Value == nil, case .. ": it isn't pointed at the old one")
+		OPEN_DOCS[opener] = nil
+		r = runWorld("s", 2, { kind = "apply", shared = true, units = { road, yard } })
+		check(r[1].error == nil and link.Value ~= nil and gidOf(link.Value) == "new", case .. ": closed, it points at the new one (" .. said(r[1]) .. "; " .. said(r[2]) .. ")")
+		yardUnit:Destroy()
+		roadUnit:Destroy()
+	end
+
+	-- a new unit that waits brings its own root too: Road points at Barn, whose Key points at the Post
+	-- that Yard is to get
+	do
+		local yard, yardUnit, opener = job("Yard", function(u, main)
+			if main then
+				make("Part", "Post", u, nil, { GateId = "post" })
+			end
+			return make("Script", "Opener", u, { Source = if main then "new" else "old" }, { GateId = "opener" })
+		end, { { op = "insert", gid = "post", parent = "root", class = "Part" }, { op = "replace", gid = "opener", class = "Script" } })
+		BLOBS.Barn = SERIALIZE_TEXT({ (unitOf("Barn", function(u)
+			make("ObjectValue", "Key", u, nil, { GateId = "key" })
+		end)) })
+		local barn = { id = "Barn", path = "Workspace.Barn", blob = true, insertUnit = true, ops = {}, refs = { { instance = "key", property = "Value", target = "Workspace.Yard.Post" } }, joints = {} }
+		local road, roadUnit, link = job("Road", function(u)
+			return make("ObjectValue", "Link", u, nil, { GateId = "link" })
+		end, {}, { { instance = "link", property = "Value", target = "Workspace.Barn", check = true } })
+		OPEN_DOCS[opener] = {}
+		local r = runWorld("s", 1, { kind = "apply", shared = true, units = { road, barn, yard } })
+		check(r[2].error == "Workspace.Yard.Post comes with unit Yard, which waits: " .. tostring(r[3].error) and WS:FindFirstChild("Barn") == nil, "a new unit waits (" .. said(r[2]) .. ")")
+		check(r[1].error == "Workspace.Barn comes with unit Barn, which waits: " .. tostring(r[2].error), "and what points at its root (" .. said(r[1]) .. ")")
+		OPEN_DOCS[opener] = nil
+		r = runWorld("s", 2, { kind = "apply", shared = true, units = { road, barn, yard } })
+		local barnUnit = WS:FindFirstChild("Barn")
+		check(barnUnit ~= nil and link.Value == barnUnit, "closed, it points at the new unit (" .. said(r[1]) .. "; " .. said(r[2]) .. ")")
+		for _, u in { yardUnit, roadUnit, barnUnit } do
+			u:Destroy()
+		end
+	end
+
 	-- gate plans such a unit only for a plugin that says it looks (src/world/land.rs)
 	local unit = shop(WS)
 	local r = runWorld("s", 1, { kind = "read", shared = true, units = { { id = "shop", path = "Workspace.Shop" } } })
