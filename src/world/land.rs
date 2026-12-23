@@ -39,13 +39,18 @@
 //!   ([`ORDER_FEATURE`]). An older one gets none: a unit with nothing else to write is refused
 //!   (its stamp stays, so a later land puts the order back), else the land warns that the order
 //!   under those parents wasn't applied, and a replaced or inserted instance stays last.
+//! - **Scripts open in an editor:** the plugin writes nothing of a unit while a write would close
+//!   someone's editor (a script main changed, one in what main deleted, any in a unit replaced
+//!   whole), since half a unit in would read as a person's edits at the next land. Nor of a unit
+//!   with a reference or joint to what such a unit brings. A plugin that doesn't look
+//!   ([`OPEN_FEATURE`]) gets no merge that could close one: the unit is refused.
 //! - **A `Generator` this land re-points:** an attribute removal on that model waits until the
 //!   references are pointed ([`hold_removals`]; the old generator would put it back), and its
 //!   result reaches the stamp, which `~written` was taken before.
 //! - **Derived subtrees** (`GeneratedFolder` under `ProceduralModel`) never count.
 
 use super::accessory::{attached, same_but_attached};
-use super::cli::{apply_job, fetch_blob, freeze_words, op_words, result_for, results, run_job, Applied, JobError, Work, WARN_BYTES, WARN_INSTANCES};
+use super::cli::{apply_job, fetch_blob, freeze_words, op_words, result_for, results, run_job, Applied, JobError, Work, SCRIPT_CLASSES, WARN_BYTES, WARN_INSTANCES};
 use super::diff::{change_keys, changes};
 use super::files::{parse_joints, parse_refs, parse_units, Joint, OutRef, UnitDecl};
 use super::merge::{merge_made, read_back, Conflict, Merge};
@@ -135,6 +140,11 @@ pub const PIVOT_FEATURE: &str = "pivot";
 /// shared read's answer, like [`PIVOT_FEATURE`]. An older plugin would fail the op, and with it
 /// every land of the unit: it gets no `order` ops.
 pub const ORDER_FEATURE: &str = "order";
+
+/// What a plugin that writes nothing of a unit while that would close someone's script editor says
+/// in `features` of a shared read's answer, like [`PIVOT_FEATURE`]. An older plugin doesn't look:
+/// it gets no op that could ([`closes_editors`]).
+pub const OPEN_FEATURE: &str = "openScripts";
 
 pub type Stamps = BTreeMap<String, Stamp>;
 
@@ -1113,10 +1123,11 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
             conflicts,
         });
     }
+    let knows = |feature: &str| live.r["features"].as_array().is_some_and(|f| f.iter().any(|x| x == feature));
     // a moved ProceduralModel: what it generated has to move along, which an older plugin can't
     // (a plain set there would leave it behind, so nothing of the unit is sent)
     let pivots: Vec<&str> = m.ops.iter().filter(|o| o["op"] == "pivot").filter_map(|o| o["path"].as_str()).collect();
-    if !pivots.is_empty() && !live.r["features"].as_array().is_some_and(|f| f.iter().any(|x| x == PIVOT_FEATURE)) {
+    if !pivots.is_empty() && !knows(PIVOT_FEATURE) {
         return Ok(refuse(format!(
             "main moved {} (a ProceduralModel) in {id}, and the Gate plugin running in the shared Studio is too old to move what it generated along with it, so nothing of the unit was written. Run `gate plugin install` on that PC and restart its Studio, then land again (`gate land --code-only` lands just the code meanwhile)",
             pivots.join(", ")
@@ -1133,7 +1144,7 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     // main's file would lose main's order for good, so the unit is refused; with other ops, the
     // land says what it leaves out
     let mut warnings = vec![];
-    if !live.r["features"].as_array().is_some_and(|f| f.iter().any(|x| x == ORDER_FEATURE)) {
+    if !knows(ORDER_FEATURE) {
         let parents: Vec<String> = m.ops.iter().filter(|o| o["op"] == "order").map(|o| o["path"].as_str().unwrap_or("?").to_string()).collect();
         m.ops.retain(|o| o["op"] != "order");
         if !parents.is_empty() {
@@ -1149,11 +1160,48 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
             ));
         }
     }
+    let closes = if knows(OPEN_FEATURE) { vec![] } else { closes_editors(&m.ops, &lt) };
+    if !closes.is_empty() {
+        return Ok(refuse(format!(
+            "main changed, deleted or reordered {} (a script, or what holds one) in {id}, and the Gate plugin running in the shared Studio is too old to see whether someone has that script open in an editor. It would close the editor, and what was typed there could be lost, so nothing of the unit was written. Run `gate plugin install` on that PC and restart its Studio, then land again (`gate land --code-only` lands just the code meanwhile)",
+            closes.join(", ")
+        )));
+    }
     if m.ops.is_empty() && point.is_empty() && joints.is_empty() {
         return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: std::mem::take(&mut m.kept), settled: lt.content_fp(), live: live_in(&by_people, ours, &lt) });
     }
     hold_removals(&mut m.ops, &point, &live_refs);
     Ok(Decision::Merge(Box::new(Merged { m, expect_fp, refs: point, joints, live: by_people, warnings })))
+}
+
+/// The paths of the `ops` that would close a script's editor in Studio, done by a plugin that
+/// doesn't look: a replace of a script, a delete of what is or holds one in `live` (but for those a
+/// move takes out first), and an `order` over one (that plugin takes what it moves out of the place
+/// for a step).
+fn closes_editors<'a>(ops: &'a [Value], live: &Tree) -> Vec<&'a str> {
+    let ids = live.by_gid();
+    let at = |gid: &Value| gid.as_str().and_then(|g| ids.get(g).copied());
+    let moved: HashSet<usize> = ops.iter().filter(|o| o["op"] == "move").filter_map(|o| at(&o["gid"])).collect();
+    let script = |class: &str| SCRIPT_CLASSES.contains(&class);
+    let left = |i: usize| live.nodes[i].children.iter().copied().filter(|c| !moved.contains(c));
+    let closes = |op: &&Value| {
+        let mut stack: Vec<usize> = match (op["op"].as_str(), at(&op["gid"])) {
+            (Some("replace"), Some(top)) => return script(&live.nodes[top].class),
+            // (added by hand: only the `pair` before gives it main's id, and main's class is its own)
+            (Some("replace"), None) => return op["class"].as_str().is_some_and(script),
+            (Some("delete"), Some(top)) => vec![top],
+            (Some("order"), Some(top)) => left(top).chain(op["children"].as_array().into_iter().flatten().filter_map(at)).collect(),
+            _ => return false,
+        };
+        while let Some(i) = stack.pop() {
+            if script(&live.nodes[i].class) {
+                return true;
+            }
+            stack.extend(left(i));
+        }
+        false
+    };
+    ops.iter().filter(closes).filter_map(|o| o["path"].as_str()).collect()
 }
 
 /// Marks `afterRefs` on each attribute removal whose model's `Generator` this land points at
@@ -1541,8 +1589,10 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                     if a.written {
                         unstamped(&mut v, format!("then failed ({e})"));
                     } else {
+                        // (without its flag, a land finds nothing to do for a unit only `--replace` named)
+                        let again = if matches!(d, Decision::Replace { .. }) { format!("land again with --replace {id}") } else { "land again".into() };
                         v["state"] = json!("notApplied");
-                        v["error"] = json!(format!("{e} (nothing of {id} was written; land again)"));
+                        v["error"] = json!(format!("{e} (nothing of {id} was written; {again})"));
                     }
                     out.units.push(v);
                     continue;
@@ -1756,6 +1806,47 @@ mod tests {
         put("a/world/units.json", "[]");
         assert_eq!(elsewhere(&commit(), "b/default.project.json", "rack", &rack), None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A script main only moves keeps its editor, and so does one in a model main replaces. A plugin
+    /// that doesn't look takes what it reorders out of the place for a step, which closes them.
+    #[test]
+    fn only_a_script_that_goes_closes_its_editor() {
+        use rbx_dom_weak::{types::Attributes, InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let mut top = dom.root_ref();
+        // Model > Folder > Script
+        for (class, id) in [("Model", "house"), ("Folder", "door"), ("Script", "opener")] {
+            top = dom.insert(top, InstanceBuilder::new(class).with_name(id).with_property("Attributes", Attributes::new().with("GateId", id)));
+        }
+        let mut bytes = vec![];
+        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        let live = Tree::read(&bytes).unwrap();
+        for (ops, want) in [
+            (vec![("replace", "opener")], vec!["opener"]),
+            (vec![("replace", "door"), ("set", "opener")], vec![]),
+            (vec![("insert", "new"), ("delete", "door")], vec!["door"]),
+            (vec![("delete", "opener"), ("replace", "house")], vec!["opener"]),
+            (vec![("move", "opener"), ("delete", "door")], vec![]),
+            (vec![("move", "door"), ("delete", "house")], vec![]),
+        ] {
+            let list: Vec<Value> = ops.iter().map(|(op, g)| json!({"op": op, "gid": g, "path": g})).collect();
+            assert_eq!(closes_editors(&list, &live), want, "{ops:?}");
+        }
+        let order = |g: &str, children: &[&str]| json!({"op": "order", "gid": g, "path": g, "children": children});
+        let opener_out = json!({"op": "move", "gid": "opener", "parent": "house"});
+        // added by hand (`pair` gives it its id): only its class says what it is
+        let hand = |class: &str| json!({"op": "replace", "gid": "new", "class": class, "path": "new"});
+        for (list, want) in [
+            (vec![order("house", &["door"])], vec!["house"]),
+            (vec![order("opener", &[])], vec![]),
+            (vec![opener_out.clone(), order("door", &[])], vec![]),
+            (vec![opener_out, order("house", &["opener", "door"])], vec!["house"]),
+            (vec![hand("Script")], vec!["new"]),
+            (vec![hand("Part")], vec![]),
+        ] {
+            assert_eq!(closes_editors(&list, &live), want, "{list:?}");
+        }
     }
 
     #[test]

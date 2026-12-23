@@ -241,6 +241,9 @@ function methods:Destroy()
 	rawset(self, "_destroyed", true)
 end
 
+-- Scripts listed here count as open in an editor.
+OPEN_DOCS = {}
+
 local function setParent(i, p)
 	local old = rawget(i, "_parent")
 	-- `i` and everything under it, `i` first (for the Descendant signals)
@@ -272,6 +275,12 @@ local function setParent(i, p)
 	rawset(i, "_parent", p)
 	if p then
 		table.insert(p._children, i)
+	end
+	-- as Studio does: a script that leaves the place, even for a moment, has its editor closed
+	if not (p and (p == game or p:IsDescendantOf(game))) then
+		for _, d in moving do
+			OPEN_DOCS[d] = nil
+		end
 	end
 	fireLive(i, "Changed", "Parent")
 	a = p
@@ -559,8 +568,6 @@ run._extra.IsServer = function()
 	return false
 end
 local editor = service("ScriptEditorService")
--- Scripts listed here count as open in an editor.
-OPEN_DOCS = {}
 editor._extra.FindScriptDocument = function(_, s)
 	return OPEN_DOCS[s]
 end
@@ -744,7 +751,8 @@ do
 		rawset(self, "_entries", entriesOf(list))
 	end
 
-	-- gate serve's world/blob: GET answers BLOBS[unit]; POST collects parts into UPLOADS[unit]
+	-- gate serve's world/blob: GET answers BLOBS[unit] (ON_FILE(unit), from the test: what happens
+	-- in the place while the file is on its way); POST collects parts into UPLOADS[unit]
 	-- and answers UPLOAD_ANSWER(unit, text) (default {"ok":true}, with an fp for a ~written
 	-- upload), or 500 for a unit in UPLOAD_FAIL. A scripts post is kept in POSTS (decoded).
 	-- Anything else has no network, as before.
@@ -767,6 +775,9 @@ do
 		end
 		if route == "world/blob" and req.Method == "GET" then
 			local text = BLOBS[q.unit]
+			if ON_FILE then
+				ON_FILE(q.unit)
+			end
 			if text == nil then
 				return { Success = false, StatusCode = 404, Body = "no file for unit " .. tostring(q.unit) }
 			end
@@ -800,7 +811,7 @@ do
 end
 BLOBS, UPLOADS, UPLOAD_FAIL, POSTS, OUTBOX = {}, {}, {}, {}, {}
 SCRIPTS_ANSWER, SCRIPTS_FAIL = nil, false
-ON_PARENT = nil
+ON_PARENT, ON_FILE = nil, nil
 UPLOAD_ANSWER = nil
 WORLD_IDS = nil
 GENERATOR_DECLARES = nil

@@ -1864,37 +1864,71 @@ local function modelStampText(blob: any, fp: string): string
 	return HttpService:JSONEncode({ blob = tostring(blob), fp = fp })
 end
 
--- Why a model at `root` may not be replaced or deleted now: a script in it (or the root itself)
--- is open in an editor, whose document can hold text .Source and the serialization don't show
--- yet (design 4.6, like put/del/swap; plugin feature `modelOpen`). Doesn't yield. Only this
--- Studio's editors are seen.
-function Models.openInside(root: Instance): string?
-	local function open(s: Instance): boolean
-		if not isScript(s) then
-			return false
-		end
-		local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, s)
-		return okDoc and doc ~= nil
+-- Is `s` a script that is open in an editor? Its document can hold text .Source and the
+-- serialization don't show yet. Doesn't yield. Only this Studio's editors are seen.
+function Models.isOpen(s: Instance): boolean
+	if not isScript(s) then
+		return false
 	end
-	local found = if open(root) then root else nil
-	if not found then
-		for _, d in root:GetDescendants() do
-			if open(d) then
-				found = d
-				break
+	local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, s)
+	return okDoc and doc ~= nil
+end
+
+-- Why a model at `root` may not be replaced or deleted now: a script in it (or the root itself)
+-- is open in an editor (design 4.6, like put/del/swap; plugin feature `modelOpen`).
+function Models.openInside(root: Instance): string?
+	local open = Models.openUnder(root)
+	return if open then open .. ", then push again" else nil
+end
+
+-- The same for a unit or an op of one: what runs again (a land, push or merge) says that itself.
+-- `leaves`: what goes out from under `root` first, with all in it, doesn't count.
+function Models.openUnder(root: Instance, leaves: { [Instance]: boolean }?): string?
+	local all = root:GetDescendants()
+	table.insert(all, 1, root)
+	for _, d in all do
+		if Models.isOpen(d) then
+			local at = d
+			while at ~= root and not (leaves and leaves[at]) do
+				at = at.Parent :: Instance
+			end
+			if at == root then
+				return d:GetFullName() .. " is open in an editor in Studio; close it there"
 			end
 		end
 	end
-	if not found then
-		return nil
-	end
-	return found:GetFullName() .. " is open in an editor in Studio; close it there, then push again"
+	return nil
 end
 
--- The same for one op of a unit: what runs again (a land, push or merge) says that itself.
-function Models.openUnder(root: Instance): string?
-	local open = Models.openInside(root)
-	return if open then (string.gsub(open, ", then push again$", "")) else nil
+-- The first editor a unit's `ops` would close, in the same words: that of a script main changed
+-- (a replace), or of one in what main deleted that no move takes out first. nil: none. `live`: the
+-- unit by GateId; it gains what a `pair` finds (added by hand, main's too, and replaced as such).
+function Models.openFor(live: { [string]: Instance }, ops: { any }): string?
+	local leaves: { [Instance]: boolean } = {}
+	for _, op in ops do
+		if op.op == "move" and live[op.gid] then
+			leaves[live[op.gid]] = true
+		elseif op.op == "pair" and live[op.parent] and not live[op.gid] then
+			for _, c in live[op.parent]:GetChildren() do
+				if c.Name == op.name and c.ClassName == op.class and c:GetAttribute("GateId") == nil then
+					live[op.gid] = c
+				end
+			end
+		end
+	end
+	for _, op in ops do
+		local inst = live[op.gid]
+		local open = nil
+		if inst and op.op == "delete" then
+			open = Models.openUnder(inst, leaves)
+		elseif inst and op.op == "replace" and Models.isOpen(inst) then
+			open = Models.openUnder(inst)
+		end
+		if open then
+			return open
+		end
+	end
+	return nil
 end
 
 -- `model` (design 4.6): the file's one root replaces what is at op.path whole, as a compare-and-
@@ -3333,7 +3367,7 @@ local function holdsLoosePart(j: Instance): boolean
 	return false
 end
 
--- Whether taking `c` out of the DataModel and back could make Studio settle a part: an enabled
+-- Whether taking `c` out of the Workspace and back could make Studio settle a part: an enabled
 -- joint in it, or one anywhere that joins a part in it, that holds an unanchored part (the moved
 -- one or the one it is joined to). Studio re-activates such a joint when it comes back and may
 -- put the part up to about 2.5e-4 studs away, which gate's exact compares read as a person's
@@ -3366,6 +3400,38 @@ end
 -- When a child leaves, Studio keeps the order of the others only under a parent with at most this
 -- many children. Under one with more, the last child takes the freed slot.
 local ORDERED_CHILDREN = 20
+
+-- Studio clears a Model's PrimaryPart when its part leaves the model, even for a moment, and then
+-- writes the pivot the model had into it (over a person's own), which reads as a person's edit.
+-- Cleared first, it writes none: call this before `i` leaves its parent. `cleared` gets each such
+-- Model and its part, for Models.setPrimary once they are back.
+function Models.clearPrimary(i: Instance, cleared: { [Instance]: Instance })
+	local over = i.Parent
+	while over and over ~= game do
+		local model = over :: any
+		if model:IsA("Model") then
+			pcall(function()
+				local part = model.PrimaryPart
+				if part and (part == i or part:IsDescendantOf(i)) then
+					model.PrimaryPart = nil
+					cleared[model] = part
+				end
+			end)
+		end
+		over = model.Parent
+	end
+end
+
+-- (one that isn't back in its Model stays cleared: Studio would take it)
+function Models.setPrimary(cleared: { [Instance]: Instance })
+	for model, part in cleared do
+		pcall(function()
+			if part:IsDescendantOf(model) then
+				(model :: any).PrimaryPart = part
+			end
+		end)
+	end
+end
 
 -- An `order` op: `parent`'s children named in `op.expect` (by GateId, in the order they are now)
 -- put in the order of `op.children` (the same ids), in the slots those ids hold now. The rest (a
@@ -3464,37 +3530,26 @@ local function orderChildren(parent: Instance, op: any, was: { Instance }?): (st
 	if kept == #final then
 		return nil
 	end
-	-- out of the DataModel and back re-activates a joint: with an unanchored part in it, Studio
+	-- out of the Workspace and back re-activates a joint: with an unanchored part in it, Studio
 	-- may settle that part a little away, which reads as a person's edit. Then the order stays.
 	for n = kept + 1, #final do
 		if weldedLoose(final[n]) then
 			return nil, "welded unanchored parts; child order left as is"
 		end
 	end
-	-- Studio closes the editor of a script that leaves the place, even for a moment
+	local cleared: { [Instance]: Instance } = {}
 	for n = kept + 1, #final do
-		local open = Models.openUnder(final[n])
-		if open then
-			return open
-		end
+		Models.clearPrimary(final[n], cleared)
 	end
-	-- a Model's PrimaryPart is cleared when its part leaves the model, even for a moment
-	local primaries = {}
-	local a: Instance? = parent
-	while a and a ~= game do
-		local here = a :: Instance
-		local ok, pp = pcall(function()
-			return (here :: any).PrimaryPart
-		end)
-		if ok and typeof(pp) == "Instance" then
-			table.insert(primaries, { here, pp })
-		end
-		a = here.Parent
-	end
-	-- all out before the first goes back, so that no freed slot changes the order they go back in
+	-- All out before the first goes back, so that no freed slot changes the order they go back in.
+	-- They wait in the place: of what leaves it, even for this one step, Studio closes the
+	-- scripts' editors and replicates new instances.
+	local aside = Instance.new("Folder")
+	aside.Name = "GateOrder"
+	aside.Parent = game:GetService("ServerStorage")
 	local ok, err = pcall(function()
 		for n = kept + 1, #final do
-			final[n].Parent = nil
+			final[n].Parent = aside
 		end
 	end)
 	-- every one goes back, whatever happened to another; one that can't is what the reason names
@@ -3506,14 +3561,13 @@ local function orderChildren(parent: Instance, op: any, was: { Instance }?): (st
 			ok, err = false, errBack
 		end
 	end
-	for _, x in primaries do
-		pcall(function()
-			if x[1].PrimaryPart ~= x[2] and x[2]:IsDescendantOf(x[1]) then
-				x[1].PrimaryPart = x[2]
-			end
-		end)
+	Models.setPrimary(cleared)
+	local why = if ok then nil else "error: " .. cleanMessage(err)
+	if #aside:GetChildren() > 0 then
+		return tostring(why) .. " (" .. pathOf(aside) .. " holds what couldn't go back)"
 	end
-	return if ok then nil else "error: " .. cleanMessage(err)
+	aside:Destroy()
+	return why
 end
 
 -- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes,
@@ -3553,6 +3607,8 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 	local wasOn: { [Instance]: boolean } = {}
 	local final: { [Instance]: any } = {}
 	local off: { Instance } = {}
+	local newModels: { string } = {} -- the GateIds of the models a replace made
+	local moved: { [Instance]: Instance } = {} -- a Model and the PrimaryPart a move took along
 	local function turnOff(d: Instance)
 		if wasOn[d] then
 			return
@@ -3645,10 +3701,12 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			end
 		end)
 	end
-	-- a joint turned off above reads as it was
+	-- a joint turned off above reads as it was, and so does a PrimaryPart a move took along
 	local function read(inst: Instance, prop: string): any
 		if prop == "Enabled" and wasOn[inst] then
 			return true
+		elseif prop == "PrimaryPart" and moved[inst] then
+			return moved[inst]
 		end
 		return (inst :: any)[prop]
 	end
@@ -3768,17 +3826,23 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			if not parent then
 				return "the new parent " .. tostring(op.parent) .. " isn't in " .. here .. "'s unit"
 			end
+			Models.clearPrimary(inst, moved)
 			inst.Parent = parent
 		elseif kind == "replace" then
 			local src = file[op.gid]
 			if not src then
 				return "the file has no instance " .. op.gid
 			end
+			-- (a script under it stays open: it goes straight from the old one to the new one)
+			if Models.isOpen(inst) then
+				return Models.openUnder(inst)
+			end
 			local new = src:Clone()
 			if not new then
 				return "can't clone it (not Archivable)"
 			end
 			for _, c in new:GetChildren() do
+				Models.clearPrimary(c, {})
 				c:Destroy()
 			end
 			if isJoint(new) then
@@ -3796,8 +3860,27 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 					end
 				end)
 			end
+			-- (a copy's apply has no walk: ask the models over it, the only ones it can be that of)
+			local over = new.Parent
+			while over and over ~= game do
+				local model = over :: any
+				pcall(function()
+					if model:IsA("Model") and model.PrimaryPart == inst then
+						model.PrimaryPart = new
+					end
+				end)
+				over = model.Parent
+			end
+			for model, part in moved do
+				if part == inst then
+					moved[model] = new
+				end
+			end
 			inst:Destroy()
 			live[op.gid] = new
+			if new:IsA("Model") then
+				table.insert(newModels, op.gid)
+			end
 		elseif kind == "set" then
 			-- set, attr, tags: checkOne checked the expect before any of them was written
 			local v = decodeValue(op.value, live)
@@ -3810,6 +3893,9 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 				final[inst] = v
 			else
 				(inst :: any)[op.prop] = v
+				if op.prop == "PrimaryPart" then
+					moved[inst] = nil -- main's now
+				end
 			end
 		elseif kind == "attr" then
 			inst:SetAttribute(op.name, decodeValue(op.value, live))
@@ -3849,6 +3935,11 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 					end
 				end
 			end
+			local open = Models.openUnder(inst)
+			if open then
+				return open
+			end
+			Models.clearPrimary(inst, {})
 			inst:Destroy()
 			live[op.gid] = nil
 		else
@@ -3967,6 +4058,21 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 					end
 				end)
 			end
+		end
+		-- a PrimaryPart that moved is still in its model, or in it again
+		Models.setPrimary(moved)
+		-- a new model came without the file's children, so without its PrimaryPart (one that its
+		-- generator made is the generator's to set: `file` leaves it out, but not what it was
+		-- cloned from, which has the same GateId)
+		for _, g in newModels do
+			pcall(function()
+				local pp = (file[g] :: any).PrimaryPart
+				local id = if pp then gidOf(pp) or "" else ""
+				local target = if pp and file[id] == pp then live[id] else nil
+				if target and target:IsDescendantOf(live[g]) then
+					(live[g] :: any).PrimaryPart = target
+				end
+			end)
 		end
 	end)
 	turnOn()
@@ -4871,6 +4977,53 @@ function RefWalk.retire(forSession: string, u: any, st: any): any
 	return { unit = u.id, removed = not left and not why, written = true }
 end
 
+-- The units of an apply job that wait (index -> why), looked at before any is written: one that
+-- would close an open script's editor (worldUnit looks again right before it writes), and one with
+-- a reference or joint to what such a unit brings. Written now, that would point at nothing and
+-- still count as landed or pushed, so nothing would point it later.
+function Models.held(units: { any }): { [number]: string }
+	local held: { [number]: string } = {}
+	for k, u in units do
+		local root = if u.byPath == true then resolveUnitPath(tostring(u.path)) else findUnit(u, false)
+		if root and (u.whole or u.refresh) then
+			held[k] = Models.openUnder(root) :: any
+		elseif root and type(u.ops) == "table" and #u.ops > 0 then
+			held[k] = Models.openFor(byGid(root), u.ops) :: any
+		end
+	end
+	local function needs(u: any): string?
+		local names: { string } = {}
+		for _, x in if type(u.refs) == "table" then u.refs else {} do
+			table.insert(names, tostring(x.target))
+		end
+		for _, j in if type(u.joints) == "table" then u.joints else {} do
+			table.insert(names, tostring(j.part0))
+			table.insert(names, tostring(j.part1))
+		end
+		for from, why in held do
+			local top = tostring(units[from].path) .. "."
+			for _, name in names do
+				if string.sub(name, 1, #top) == top and not resolveUnitPath(name) then
+					return name .. " comes with unit " .. tostring(units[from].id) .. ", which waits: " .. why
+				end
+			end
+		end
+		return nil
+	end
+	local more = next(held) ~= nil
+	while more do
+		more = false
+		for k, u in units do
+			local why = if held[k] or u.refsOnly then nil else needs(u)
+			if why then
+				held[k] = why
+				more = true
+			end
+		end
+	end
+	return held
+end
+
 -- The first half of one unit of a world job: find it, write it (apply), give it ids (pull).
 -- Returns its result so far; `st.root` is the unit for the second half (`finishUnit`), which
 -- runs once every unit of the job is written, so references between units resolve.
@@ -4967,9 +5120,12 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 			error(why, 0)
 		end
 		if target then
-			if u.expectFp and fingerprint(serializeSettled(target :: Instance)) ~= u.expectFp then
+			local stop = if u.expectFp and fingerprint(serializeSettled(target :: Instance)) ~= u.expectFp
+				then tostring(u.path) .. " changed in the copy since gate read it; run the command again"
+				else Models.openUnder(target :: Instance)
+			if stop then
 				ours:Destroy()
-				error(tostring(u.path) .. " changed in the copy since gate read it; run the command again", 0)
+				error(stop, 0)
 			end
 			ours.Parent = (target :: Instance).Parent;
 			(target :: Instance):Destroy()
@@ -4998,8 +5154,12 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 			if shared and pathOf(root :: Instance) ~= u.path then
 				error("unit " .. u.id .. " is at " .. pathOf(root :: Instance) .. " now, not " .. u.path .. "; land again", 0)
 			end
-			if u.expectFp and fingerprint(serializeSettled(root :: Instance)) ~= u.expectFp then
-				error("unit " .. u.id .. " changed in " .. where .. " since gate read it; run the command again", 0)
+			local stop = if u.expectFp and fingerprint(serializeSettled(root :: Instance)) ~= u.expectFp
+				then "unit " .. u.id .. " changed in " .. where .. " since gate read it; run the command again"
+				else Models.openUnder(root :: Instance)
+			if stop then
+				ours:Destroy()
+				error(stop, 0)
 			end
 			ours.Parent = (root :: Instance).Parent;
 			(root :: Instance):Destroy()
@@ -5088,14 +5248,18 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 	elseif kind == "apply" then
 		-- the whole unit as gate read it, or nothing: an edit made in the copy since the read
 		-- (on a property no op touches) would otherwise be stamped as pushed, or replaced by the
-		-- whole-unit pass that follows a drift
+		-- whole-unit pass that follows a drift. Nor is any of it written while an op would close
+		-- someone's editor: what the others put in would read as a person's edits at the next land.
 		-- (the file is fetched first: nothing yields between the check and the ops)
 		local ours = if u.blob then download(forSession, job, u.id) else nil
-		if u.expectFp and fingerprint(serializeSettled(root :: Instance)) ~= u.expectFp then
+		local stop = if u.expectFp and fingerprint(serializeSettled(root :: Instance)) ~= u.expectFp
+			then "unit " .. u.id .. " changed in " .. where .. " since gate read it; run the command again"
+			else Models.openFor(byGid(root :: Instance), u.ops or {})
+		if stop then
 			if ours then
 				ours:Destroy()
 			end
-			error("unit " .. u.id .. " changed in " .. where .. " since gate read it; run the command again", 0)
+			error(stop, 0)
 		end
 		st.written = true
 		-- `afterRefs`: an attribute removal on a model whose Generator this land re-points. Run
@@ -5211,8 +5375,9 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		-- what this plugin can do that an older one can't (src/world/land.rs PIVOT_FEATURE)
 		-- (`unuploaded`: its adopts, pulls and live reads list content that isn't uploaded;
 		-- `removeUnits`: it removes a landed unit, with what a ProceduralModel built, and knows its
-		-- root for as long as that stands, src/world/retire.rs)
-		r.features = { "pivot", "order", "unuploaded", "removeUnits" }
+		-- root for as long as that stands, src/world/retire.rs; `openScripts`: it writes nothing of
+		-- a unit while that would close someone's editor)
+		r.features = { "pivot", "order", "unuploaded", "removeUnits", "openScripts" }
 		-- the outside references the place holds now: a land stamps them, and the next one
 		-- compares (they serialize as nil, so the fingerprint can't see a person re-point one)
 		if budget and type(budget.instances) == "number" then
@@ -6342,6 +6507,7 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	end
 	local function body()
 		local states = {}
+		local held = if kind == "apply" then Models.held(units) else {}
 		-- every unit written first ...
 		for k, u in units do
 			-- `live`: a live read's options (src/world/live.rs); `lease`: the land lease a shared
@@ -6351,6 +6517,8 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 			local ok, r
 			if shared and kind == "apply" and not (u.retire == true or u.insertUnit or u.whole or u.refsOnly or u.merge or u.pivotMerge) then
 				ok, r = false, "gate land lands whole units or merges"
+			elseif held[k] then
+				ok, r = false, held[k]
 			else
 				ok, r = pcall(function()
 					if shared and kind == "apply" then
