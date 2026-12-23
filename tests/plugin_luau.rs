@@ -95,6 +95,14 @@ fn plugin_inbound_scan_leaves_out_studios_own_ui() {
     run(&body, "ref_scope");
 }
 
+/// A failed property read is slow (0.6 ms on a Mac): a look at a unit and the end of an apply ask
+/// an instance only for the reference properties its class has, not for all eight.
+#[test]
+fn plugin_asks_each_class_once_which_references_it_has() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/ref_reads.luau")).unwrap();
+    run(&body, "ref_reads");
+}
+
 #[test]
 fn plugin_world_order_op_restores_mains_order() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/world_order.luau")).unwrap();
