@@ -3,6 +3,8 @@
 //! runs the explicitly configured real r-engine on `tests/fixtures/jest-engine` and skips without one. A
 //! temporary home, never ~/.gate; a dead `--port` (nothing here starts a serve); 127.0.0.1 only.
 
+mod stand_in;
+
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -13,10 +15,7 @@ static N: AtomicU32 = AtomicU32::new(0);
 const RUNTIME: &str = "local TS = {}\nfunction TS.import(module)\n\t\tif _G[module] then\n\t\t\terror('multiple TS runtimes')\n\t\tend\nend\nreturn TS\n";
 
 fn fake() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let fake = exe.parent().unwrap().parent().unwrap().join("examples").join(format!("gate-fake-rengine{}", std::env::consts::EXE_SUFFIX));
-    assert!(fake.is_file(), "{} is missing: cargo build --example gate-fake-rengine (plain `cargo test` builds it)", fake.display());
-    fake
+    stand_in::stand_in("gate-fake-rengine")
 }
 
 fn temp_home(name: &str) -> PathBuf {

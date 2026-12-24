@@ -3637,8 +3637,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_refresh_that_couldnt_restart_the_studio_changes_nothing() {
-        let fake = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples").join("gate-fake-studio.exe");
-        assert!(fake.is_file(), "{} is missing: build the examples (cargo test builds them)", fake.display());
+        let fake = crate::stand_in::stand_in("gate-fake-studio");
         let home = std::env::temp_dir().join(format!("gate-refresh-cant-start-{}", std::process::id())).join(".gate");
         let copies = Copies::new(&home);
         let save = |name: &str| {
@@ -3737,8 +3736,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn touch_resolves_a_copy_by_id_studio_id_name_then_cwd() {
-        let fake = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples").join("gate-fake-studio.exe");
-        assert!(fake.is_file(), "{} is missing: build the examples (cargo test builds them)", fake.display());
+        let fake = crate::stand_in::stand_in("gate-fake-studio");
         let root = std::env::temp_dir().join(format!("gate-touch-resolve-{}", std::process::id()));
         let home = root.join(".gate");
         let copies = Copies::new(&home);

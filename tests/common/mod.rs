@@ -2,6 +2,9 @@
 //! file uses some of it.
 #![allow(dead_code)]
 
+#[path = "../stand_in/mod.rs"]
+mod stand_in;
+
 use std::path::PathBuf;
 
 /// The fake Studio's process name.
@@ -9,17 +12,9 @@ pub fn fake_name() -> String {
     format!("gate-fake-studio{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// `cargo test` builds examples next to the test binaries: target/<profile>/examples.
+/// The built fake Studio.
 pub fn fake_studio() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let profile = exe.parent().unwrap().parent().unwrap();
-    let fake = profile.join("examples").join(fake_name());
-    assert!(
-        fake.is_file(),
-        "{} is missing: run plain `cargo test` (it builds examples), or `cargo build --example gate-fake-studio` first",
-        fake.display()
-    );
-    fake
+    stand_in::stand_in("gate-fake-studio")
 }
 
 /// A fresh temporary folder `<name>-<pid>`. On a Mac its canonical path (the temp folder is

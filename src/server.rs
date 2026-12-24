@@ -5702,8 +5702,7 @@ mod tests {
     /// private desktop and a temporary home; never Studio.
     #[cfg(windows)]
     fn studios_with_c(name: &str) -> (Arc<crate::studios::Studios>, PathBuf) {
-        let fake = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples").join("gate-fake-studio.exe");
-        assert!(fake.is_file(), "{} is missing: build the examples (cargo test builds them)", fake.display());
+        let fake = crate::stand_in::stand_in("gate-fake-studio");
         let root = std::env::temp_dir().join(format!("gate-{name}-{}", std::process::id()));
         let home = root.join(".gate");
         let copies = crate::copies::Copies::new(&home);

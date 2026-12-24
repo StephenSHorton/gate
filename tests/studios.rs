@@ -1029,11 +1029,11 @@ fn a_signed_out_studio_is_stopped_once_and_remembered_until_a_sign_in() {
     let st = Studios::new(Copies::new(&home), cfg);
     let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
 
-    let began = Instant::now();
     let (code, v) = st.up("out");
     assert_eq!((code, &v["signIn"]), (200, &json!("checking")), "{v}");
     let w = Watch::new(v["pid"].as_u64().unwrap() as u32);
     let (code, v) = st.up("late");
+    let late_began = Instant::now(); // its boot timeout counts from its own start
     assert_eq!(code, 200, "{v}");
     let late_pid = v["pid"].clone();
     // both starting: nothing to see yet
@@ -1074,7 +1074,7 @@ fn a_signed_out_studio_is_stopped_once_and_remembered_until_a_sign_in() {
     assert_eq!(state("next")["signIn"], "signedIn");
 
     // late is only slow: killed at its boot timeout and started once more
-    std::thread::sleep(Duration::from_secs(8).saturating_sub(began.elapsed()) + Duration::from_millis(200));
+    std::thread::sleep(Duration::from_secs(8).saturating_sub(late_began.elapsed()) + Duration::from_millis(200));
     st.copy_began("next");
     st.tick();
     let s = state("late");
@@ -1308,7 +1308,7 @@ fn a_copys_auto_recovery_files_move_when_its_studio_ends() {
 
     #[cfg(windows)]
     let lock_by = |pid: u32| {
-        let host = std::env::var("COMPUTERNAME").unwrap();
+        let host = gate::runner::computer_names().into_iter().next().unwrap();
         std::fs::write(entry.lock_file(), format!("{pid}\nRobloxStudioBeta\n{host}\n\n")).unwrap();
     };
     #[cfg(windows)]

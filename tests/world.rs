@@ -5,6 +5,8 @@
 //! fake plays the shared place for `gate land` (record jobs on a `ServerStorage` attribute map).
 //! Uses a temporary home and repos, never ~/.gate, never Studio.
 
+mod stand_in;
+
 use gate::copies::{CopyEntry, Copies};
 use gate::runner::Budget;
 use gate::server::{serve, Gate, Served};
@@ -8659,11 +8661,7 @@ fn copy_refresh_paths_refuses_an_older_copy_plugin_and_no_shared_studio() {
 
 /// `cargo build --example gate-fake-view` puts it in target/<profile>/examples.
 fn fake_view() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let profile = exe.parent().unwrap().parent().unwrap();
-    let fake = profile.join("examples").join(format!("gate-fake-view{}", std::env::consts::EXE_SUFFIX));
-    assert!(fake.is_file(), "{} is missing: run `cargo build --example gate-fake-view` first", fake.display());
-    fake
+    stand_in::stand_in("gate-fake-view")
 }
 
 /// Every byte of the fake place and its stamps.

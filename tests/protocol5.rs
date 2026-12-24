@@ -6,6 +6,8 @@
 //! rest run everywhere, so their Windows-only helpers go unused elsewhere.
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
+mod stand_in;
+
 use gate::copies::{CopyEntry, Copies};
 use gate::mirror::Mirror;
 use gate::runner::Budget;
@@ -21,10 +23,7 @@ const TEST_DESKTOP: &str = "gate-p5-test";
 static N: AtomicU32 = AtomicU32::new(0);
 
 fn fake_studio() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let fake = exe.parent().unwrap().parent().unwrap().join("examples").join(format!("gate-fake-studio{}", std::env::consts::EXE_SUFFIX));
-    assert!(fake.is_file(), "{} is missing: run plain `cargo test` (it builds examples)", fake.display());
-    fake
+    stand_in::stand_in("gate-fake-studio")
 }
 
 fn temp_home(name: &str) -> PathBuf {
