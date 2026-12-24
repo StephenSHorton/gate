@@ -2,6 +2,8 @@
 //! the base cache and `Copies::create`, and the built CLI lists and removes the copies in a
 //! temp home. Nothing here downloads, signs in, or opens Studio.
 
+mod stand_in;
+
 use gate::copies::{Base, Copies, CopyState, NewCopy};
 use gate::rbxl::{raw_chunks, read_marker, Marker};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
@@ -82,10 +84,7 @@ fn dead_port() -> String {
 }
 
 fn fake_studio() -> std::path::PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let fake = exe.parent().unwrap().parent().unwrap().join("examples").join(format!("gate-fake-studio{}", std::env::consts::EXE_SUFFIX));
-    assert!(fake.is_file(), "{} is missing: run plain `cargo test`", fake.display());
-    fake
+    stand_in::stand_in("gate-fake-studio")
 }
 
 fn gate(home: &Path, cwd: &Path, args: &[&str]) -> (i32, Value) {
