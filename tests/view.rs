@@ -2,6 +2,8 @@
 //! gate-view is `examples/gate-fake-view.rs` through `GATE_VIEW_EXE`: no window, no registry,
 //! never the real viewer (`GATE_VIEW_EXE` wins over the gate-view.exe beside gate).
 
+mod stand_in;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,11 +11,7 @@ use std::time::{Duration, Instant};
 
 /// `cargo build --example gate-fake-view` puts it in target/<profile>/examples.
 fn fake_view() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let profile = exe.parent().unwrap().parent().unwrap();
-    let fake = profile.join("examples").join(format!("gate-fake-view{}", std::env::consts::EXE_SUFFIX));
-    assert!(fake.is_file(), "{} is missing: run `cargo build --example gate-fake-view` first (or plain `cargo test`, which builds examples)", fake.display());
-    fake
+    stand_in::stand_in("gate-fake-view")
 }
 
 fn scratch(name: &str) -> PathBuf {

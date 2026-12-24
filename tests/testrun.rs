@@ -7,6 +7,8 @@
 //! there); the rest run everywhere, so their helpers go unused elsewhere.
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code, unused_imports))]
 
+mod stand_in;
+
 use gate::copies::Copies;
 use gate::runner::Budget;
 use gate::server::{serve, Gate};
@@ -28,10 +30,7 @@ fn scale() -> f64 {
 }
 
 fn fake_studio() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let fake = exe.parent().unwrap().parent().unwrap().join("examples").join(format!("gate-fake-studio{}", std::env::consts::EXE_SUFFIX));
-    assert!(fake.is_file(), "{} is missing: run plain `cargo test` (it builds examples)", fake.display());
-    fake
+    stand_in::stand_in("gate-fake-studio")
 }
 
 fn temp_home(name: &str) -> PathBuf {

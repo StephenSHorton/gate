@@ -98,6 +98,30 @@ impl BusyWait {
     }
 }
 
+/// Where the tests' stand-in programs are, shared with `tests/`.
+#[cfg(test)]
+#[path = "../tests/stand_in/mod.rs"]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod stand_in;
+
+#[cfg(test)]
+mod stand_in_tests {
+    use super::stand_in::examples_for;
+    use std::path::Path;
+
+    /// Old and new Cargo put the test program in different folders, the stand-ins in one.
+    #[test]
+    fn stand_ins_are_found_from_old_and_new_cargo_folders() {
+        for profile in ["/w/target/debug", "/w/target/release", "/w/target/aarch64-apple-darwin/debug", "/build/deps/target/debug"] {
+            let want = Path::new(profile).join("examples");
+            for exe in ["deps/studios-1a2b", "build/gate/1a2b/out/studios-1a2b"] {
+                assert_eq!(examples_for(&Path::new(profile).join(exe)).as_deref(), Some(want.as_path()), "{profile}/{exe}");
+            }
+        }
+        assert_eq!(examples_for(Path::new("/w/elsewhere/studios")), None);
+    }
+}
+
 #[cfg(test)]
 mod busy_wait_tests {
     use super::*;
