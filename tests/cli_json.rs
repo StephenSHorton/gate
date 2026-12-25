@@ -362,6 +362,28 @@ fn studio_up_wait_asks_the_next_serve_after_a_handover() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// Without `--wait` too, `gate studio up` waits while another Studio signs in, which takes
+/// seconds. For a slot it doesn't.
+#[test]
+fn studio_up_waits_unasked_only_for_another_studios_sign_in() {
+    let home = temp_home("sign-in-wait");
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port().to_string();
+    let server = std::thread::spawn(move || {
+        answer_once(&l, 409, &json!({"error": "another Studio (pid 7) is still signing in", "retry": true, "waitingFor": "sign-in"}));
+        answer_once(&l, 200, &json!({"id": "gym", "pid": 1, "studioName": "gate-gym.rbxl", "state": "booting", "alreadyUp": false, "signIn": "checking"}));
+        answer_once(&l, 409, &json!({"error": "no slot", "retry": true, "waitingFor": "slot"}));
+    });
+    let up = || run(&home, &home, &["studio", "up", "gym", "--json", "--port", &port], &[]);
+    let (code, v, err) = up();
+    assert_eq!((code, v["pid"].as_u64()), (0, Some(1)), "{v} {err}");
+    assert!(err.contains("another Studio (pid 7) is still signing in"), "{err}");
+    let (code, v, _) = up();
+    assert_eq!((code, v["error"].as_str()), (1, Some("no slot")), "{v}");
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 // ---------------------------------------------------------------------------------------------
 // gate world stale: git and files only, no serve (a dead port all the same)
 

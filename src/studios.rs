@@ -9,7 +9,7 @@
 //!   folder and never mutes it;
 //!   409 `signedOut: true` while Studio is known to be signed out (see below; `force: true` tries
 //!   anyway), 404 no such copy, 409 another Studio holds the file, 409 `retry: true` no slot or RAM,
-//!   with `waitingFor` (`slot`, `memory`, `serve`, `install`: Studio's folder changed in the last minute, `stop`: the copy's Studio is being stopped, or on a Mac `sign-in`) and `room` (`runner::Room`: free RAM, the
+//!   with `waitingFor` (`slot`, `memory`, `serve`, `install`: Studio's folder changed in the last minute, `stop`: the copy's Studio is being stopped, `sign-in`: another Studio is signing in) and `room` (`runner::Room`: free RAM, the
 //!   measured per-Studio size, what held Studios will still grow into) (`gate studio up --wait`
 //!   retries), 500 the launch failed.
 //! - `POST /gate/studio/down {id}` -> `{id, stopped}` (stopped false: it wasn't running). Serve
@@ -64,6 +64,13 @@
 //! later pass ([`Studios::put_off`]). A Studio without a log
 //! is stopped at once. Handed over copies aren't stopped. Nothing can guard a serve that is itself
 //! killed (Ctrl-C, its window closed): Windows ends its jobs with it.
+//!
+//! One start at a time: two Studios that renew that token at once sign the person out too. So no start
+//! (`up`, a boot retry, the restart of a refresh) goes through while another Studio, gate's or the
+//! person's, may be signing in ([`Studios::signing_in`]; `Config.start_turns` on Windows): `409 retry`
+//! with `waitingFor: "sign-in"`, which the CLI waits for without `--wait` too. gate can't hold back
+//! the person's own starts, nor the server and clients of a multiplayer test, which Studio starts
+//! together.
 //!
 //! Handover (design "Serve without restarts"): `gate serve stop --handover` calls
 //! [`Studios::hand_over`], which leaves every copy's job handle inside its own Studio
@@ -334,6 +341,25 @@ pub type Pressure = Arc<dyn Fn() -> bool + Send + Sync>;
 /// tests. None: unknown.
 pub type CpuLoad = Arc<dyn Fn() -> Option<f64> + Send + Sync>;
 
+/// Studios take turns to start, as two that renew the sign-in at once sign the person out
+/// (`studio_log::starting`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartTurns {
+    /// The longest a Studio holds up the next start, from its own, if its log never says how its login
+    /// went.
+    pub limit: Duration,
+    /// How long after its login went through the next one may start: the next reads the token this one
+    /// saves, and no line of its log says when that is.
+    pub settle: Duration,
+}
+
+impl Default for StartTurns {
+    /// As long as on a Mac (`gate_mac::sign_in`).
+    fn default() -> StartTurns {
+        StartTurns { limit: Duration::from_secs(30), settle: Duration::from_secs(5) }
+    }
+}
+
 /// How the supervisor starts and watches Studios.
 #[derive(Clone)]
 pub struct Config {
@@ -365,6 +391,9 @@ pub struct Config {
     /// How long after a login went through its new token may still be unsaved (Studio's log doesn't
     /// say when it is).
     pub sign_in_settle: Duration,
+    /// When a start waits for another Studio's sign-in. None: never (`Config::new`, a stand-in Studio;
+    /// a Mac goes by `gate_mac::sign_in` instead). `Config::load` sets it on Windows.
+    pub start_turns: Option<StartTurns>,
     /// Studio's log folder, for the sign-in and the boot-timeout report. None = [`default_logs`].
     pub log_dir: Option<PathBuf>,
     /// Folder of the person's Studio settings files (`%LOCALAPPDATA%\Roblox`) that
@@ -438,6 +467,7 @@ impl Config {
             sign_in_probe: Duration::from_secs(300),
             sign_in_cap: Duration::from_secs(15),
             sign_in_settle: Duration::from_secs(2),
+            start_turns: None,
             log_dir: None,
             roblox_dir: None,
             studio_root: None,
@@ -487,6 +517,7 @@ impl Config {
             .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows)).map(|l| PathBuf::from(l).join("Roblox")));
         // Real Studio only: a stand-in (`GATE_STUDIO_EXE`) starts as it is, unmuted.
         cfg.studio_root = (cfg!(windows) && cfg.exe.is_none()).then(|| crate::studio_dir::root(home));
+        cfg.start_turns = (cfg!(windows) && cfg.exe.is_none()).then(StartTurns::default);
         cfg.studio_quiet = crate::studio_dir::QUIET;
         Ok(cfg)
     }
@@ -806,6 +837,9 @@ pub struct Studios {
     own_err: Mutex<Option<(PathBuf, String)>>,
     /// When the next watchdog pass is due at the latest, for a stop that was put off.
     pass_by: Mutex<Option<Instant>>,
+    /// The logs of the Studios that started lately, whoever started them: by process, with when it
+    /// started ([`Studios::look_at_starts`]). Its own lock, never held while searching for them.
+    start_logs: Mutex<BTreeMap<u32, (SystemTime, PathBuf)>>,
     /// Serve's event log (`GET /gate/events`), shared with the Gate (see `Gate::events`).
     pub events: std::sync::Arc<crate::events::Events>,
 }
@@ -1042,6 +1076,7 @@ impl Studios {
             queue_cv: Condvar::new(),
             own_err: Mutex::new(None),
             pass_by: Mutex::new(None),
+            start_logs: Default::default(),
             events: Default::default(),
         }
     }
@@ -1284,6 +1319,7 @@ impl Studios {
         if !hear {
             self.ready_own_folder();
         }
+        self.look_at_starts();
         let mut inner = match self.once_stopped(id) {
             Ok(i) => i,
             Err(no) => return no,
@@ -1419,7 +1455,7 @@ impl Studios {
             );
             return Judged::Reply((409, json!({"error": e, "retry": true, "waitingFor": "memory", "room": room})));
         }
-        if let Some(pid) = self.signing_in() {
+        if let Some(pid) = self.signing_in(None) {
             let e = format!(
                 "another Studio (pid {pid}) is still signing in to Roblox. Two that sign in at once can sign the person out, \
                  so gate starts {id} in a moment (at most about 30 s after the other started). Run this again, or use --wait."
@@ -1459,6 +1495,7 @@ impl Studios {
         if !hear {
             self.ready_own_folder();
         }
+        self.look_at_starts();
         let asked = Instant::now();
         // Declared before `inner`, so it drops after it (it takes the Studios lock): the place
         // counts this waiter off however the wait ends, a panic included, and lapses later.
@@ -1567,6 +1604,11 @@ impl Studios {
             }
             let left = hold.map_or(QUEUE_LOOK, |h| h.saturating_sub(asked.elapsed()).min(QUEUE_LOOK)).max(Duration::from_millis(10));
             inner = self.queue_cv.wait_timeout(inner, left).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0);
+            if waiting_for == runner::SIGN_IN {
+                drop(inner);
+                self.look_at_starts();
+                inner = self.inner();
+            }
         };
         drop(inner);
         out
@@ -1858,12 +1900,64 @@ impl Studios {
         out
     }
 
-    /// macOS: a Studio that may still be signing in, so that no other may start (`gate_mac::sign_in`).
-    fn signing_in(&self) -> Option<u32> {
+    fn start_logs(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, (SystemTime, PathBuf)>> {
+        self.start_logs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The Studio processes young enough to hold up a start (`Config.start_turns`), gate's, the
+    /// person's and another serve's, with when each started. Of stand-ins only those on this gate
+    /// home's files: tests run side by side.
+    fn young_studios(&self) -> Vec<(u32, SystemTime)> {
+        let Some(turns) = self.cfg.start_turns else { return vec![] };
+        let name = self.exe_name();
+        let pids: Vec<u32> = if self.cfg.exe.is_none() {
+            runner::pids_named(&name).unwrap_or_default()
+        } else {
+            let home = self.copies.home.to_string_lossy().into_owned();
+            let all = runner::list_processes_named(&name).unwrap_or_default();
+            all.into_iter().filter(|(_, line)| line.contains(&home)).map(|(pid, _)| pid).collect()
+        };
+        // (one from the future: the clock was set back, and that holds nothing up)
+        let young = |at: &SystemTime| at.elapsed().is_ok_and(|age| age < turns.limit + turns.settle);
+        pids.into_iter().filter_map(|pid| Some((pid, created_at(pid).filter(young)?))).collect()
+    }
+
+    /// Finds the logs of the Studios that started lately, for [`Studios::signing_in`]. Never under the
+    /// Studios lock: the folder holds thousands.
+    fn look_at_starts(&self) {
+        let young = self.young_studios();
+        let unknown: Vec<(u32, SystemTime)> = {
+            let mut logs = self.start_logs();
+            logs.retain(|pid, (at, _)| young.contains(&(*pid, *at)));
+            young.into_iter().filter(|(pid, _)| !logs.contains_key(pid)).collect()
+        };
+        let Some(dir) = self.cfg.logs().filter(|_| !unknown.is_empty()) else { return };
+        let found = studio_log::of_processes(&dir, &unknown);
+        let started = |pid: u32| unknown.iter().find(|(p, _)| *p == pid).map(|(_, at)| *at);
+        self.start_logs().extend(found.into_iter().filter_map(|(pid, log)| Some((pid, (started(pid)?, log)))));
+    }
+
+    /// A Studio that may still be renewing its sign-in, so that no other may start
+    /// (`studio_log::starting`): any on this computer but `but`, going by the young ones' logs as they
+    /// are now. One whose log [`Studios::look_at_starts`] hasn't found (yet) counts. On a Mac by
+    /// `gate_mac::sign_in`.
+    fn signing_in(&self, but: Option<u32>) -> Option<u32> {
         #[cfg(target_os = "macos")]
-        return self.studio_exe().ok().and_then(|exe| gate_mac::sign_in::starting_now(&exe, &self.exe_name()));
+        {
+            let _ = but;
+            self.studio_exe().ok().and_then(|exe| gate_mac::sign_in::starting_now(&exe, &self.exe_name()))
+        }
         #[cfg(not(target_os = "macos"))]
-        None
+        {
+            let turns = self.cfg.start_turns?;
+            let young = self.young_studios();
+            let logs = self.start_logs();
+            let starting = |(pid, at): &(u32, SystemTime)| {
+                let log = logs.get(pid).filter(|(t, _)| t == at).and_then(|(_, p)| studio_log::read_start(p));
+                at.elapsed().is_ok_and(|age| studio_log::starting(log.as_deref(), age, turns.limit, turns.settle))
+            };
+            young.iter().filter(|(pid, _)| Some(*pid) != but).find(|s| starting(s)).map(|(pid, _)| *pid)
+        }
     }
 
     /// Looks at every booting Studio: its own log ([`Studios::find_logs`]; others may be booting too)
@@ -2129,10 +2223,12 @@ impl Studios {
             Ok(m) => m,
             Err(e) => return err(500, e),
         };
+        let began = Instant::now();
         // when this first wanted to stop the Studio there is now (`Held::seq`)
         let mut asked = (0, Instant::now());
         let (mut inner, held, hear) = loop {
             self.find_logs(|i, _| i == id);
+            self.look_at_starts();
             // (one a `down` stops isn't started again: the copy is refreshed without)
             let mut inner = match self.once_stopped(id) {
                 Ok(i) => i,
@@ -2146,8 +2242,14 @@ impl Studios {
                 if let Some(why) = inner.held.get(id).and_then(in_use) {
                     return (409, json!({"error": format!("copy {id} is in use: {why}. Refreshing restarts its Studio, which would end that. Run gate copy refresh {id} again once it is done"), "inUse": true}));
                 }
-                // the restart is a start: never while another Studio signs in (macOS), as `up`
-                if let Some(pid) = self.signing_in() {
+                // the restart is a start: never while another Studio signs in, as `up`. That is
+                // usually over in seconds, so it waits for it as for this one's own below
+                if let Some(pid) = self.signing_in(inner.held.get(id).map(|h| h.job.pid())) {
+                    if began.elapsed() < self.cfg.sign_in_cap {
+                        drop(inner);
+                        std::thread::sleep(SIGN_IN_POLL);
+                        continue;
+                    }
                     let e = format!("another Studio (pid {pid}) is still signing in to Roblox, so gate doesn't restart copy {id}'s Studio now; nothing was changed. Run gate copy refresh {id} again in a moment");
                     return (409, json!({"error": e, "retry": true, "waitingFor": runner::SIGN_IN}));
                 }
@@ -2664,7 +2766,7 @@ impl Studios {
                 continue;
             }
             let again = l.again() && inner.signed_out.is_none();
-            if again && self.signing_in().is_some() {
+            if again && self.signing_in(inner.held.get(id).map(|h| h.job.pid())).is_some() {
                 continue; // the retry is a start too: at a later pass
             }
             let mut why = self.boot_timeout_message(&l, again);
@@ -2716,6 +2818,9 @@ impl Studios {
     /// whenever it is [`Studios::pass_due`].
     pub fn tick(&self) {
         self.find_logs(|_, h| h.state == CopyState::Booting);
+        if self.inner().held.values().any(|h| h.state == CopyState::Booting) {
+            self.look_at_starts(); // for a boot retry
+        }
         self.pass();
         let mut inner = self.inner();
         for h in inner.held.values_mut() {
