@@ -989,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "gate"
-version = "1.13.2"
+version = "1.13.3"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -1019,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "gate-auth"
-version = "1.13.2"
+version = "1.13.3"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "gate-mac"
-version = "1.13.2"
+version = "1.13.3"
 dependencies = [
  "block2 0.6.2",
  "libc",
@@ -1047,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "gate-view"
-version = "1.13.2"
+version = "1.13.3"
 dependencies = [
  "base64 0.22.1",
  "blake3",

@@ -11,10 +11,19 @@
 //! then signs in there, `login [end][success]` follows in the same log, so the last sign counts.
 //!
 //! The login itself runs from `login (automatic) [start]` to `login [end][success]` or `[failure]`
-//! (1,686 of them: half under 0.4 s, the slowest 10 s). In 8% Studio renews its refresh token then,
-//! which uses the old one up, so a Studio killed in between can sign the person out of every Studio
-//! ([`signing_in`], [`busy`]). A multiplayer test's server and clients log in too, each in a log of
-//! its own that names the copy's file.
+//! (1,686 of them: half under 0.4 s, the slowest 10 s). Often Studio renews its refresh token then
+//! (8% of those, 32 of the 52 starts of 12-24), which uses the old one up, so a Studio killed in
+//! between can sign the person out of every Studio ([`signing_in`], [`busy`]). A multiplayer test's
+//! server and clients log in too, each in a log of its own that names the copy's file.
+//!
+//! Two that renew at once sign the person out as well: both read the same token, Roblox refuses the
+//! second, and that one deletes the sign-in they share. So Studios start one after the other
+//! ([`starting`]). It happened twice on 12-24, each time to two Studios started in the same second:
+//! both logs say `Retrieved new access token` within 0.05 s, one login ends in `[failure]` and a
+//! logout, and the next start meets the sign-in page. Two more pairs of one second that didn't
+//! renew were fine, and so was every start 10 s or more after another's renewal. Those 52 logs have
+//! every login within 5 s of the process's start, but for one of a person at the sign-in page, and
+//! no renewal later, though one Studio ran for 28 hours.
 //!
 //! **A line's time of day runs ahead** by as long as Studio took to its first line (18 s on a full
 //! CPU); its second field is the process's age in seconds, and right.
@@ -69,13 +78,18 @@ pub fn sign_in_of(log: &str) -> SignIn {
 const LOGIN_START: (&str, &str) = ("login (", "[start]");
 const LOGIN_END: &str = "login [end]";
 
-/// Whether a sign-in is under way at the end of `log`: begun, not ended, and no sign-in page shown
-/// since. Pure.
-pub fn signing_in(log: &str) -> bool {
+/// Where the login begins that is under way at the end of `log`: begun, not ended, and no sign-in
+/// page shown since.
+fn under_way(log: &str) -> Option<usize> {
     let line = |at: usize| log[at..].lines().next().unwrap_or_default();
-    let Some(start) = log.rmatch_indices(LOGIN_START.0).map(|(at, _)| at).find(|at| line(*at).contains(LOGIN_START.1)) else { return false };
+    let start = log.rmatch_indices(LOGIN_START.0).map(|(at, _)| at).find(|at| line(*at).contains(LOGIN_START.1))?;
     let since = &log[start..];
-    !since.contains(LOGIN_END) && !SIGNED_OUT.iter().any(|m| since.contains(m))
+    (!since.contains(LOGIN_END) && !SIGNED_OUT.iter().any(|m| since.contains(m))).then_some(start)
+}
+
+/// Whether a sign-in is under way at the end of `log`. Pure.
+pub fn signing_in(log: &str) -> bool {
+    under_way(log).is_some()
 }
 
 /// Whether the Studio that wrote `log`, `age` after its process started, must not be stopped yet:
@@ -85,15 +99,36 @@ pub fn busy(log: &str, age: Duration, settle: Duration) -> bool {
     if signing_in(log) {
         return true;
     }
-    if sign_in_of(log) != SignIn::Yes {
+    // (a NO after it, that Studio starting over, changes nothing about the token)
+    if sign_in_of(log) == SignIn::SignedOut {
         return false;
     }
-    let Some(done) = log.rfind(LOGIN_DONE) else { return false };
-    let begin = log[..done].rfind('\n').map_or(0, |n| n + 1);
-    let Some(end) = log[begin..].lines().next().and_then(line_age) else { return false };
+    let Some(end) = log.rfind(LOGIN_DONE).and_then(|at| age_at(log, at)) else { return false };
     // the age, or what it wrote since
     let last = log.lines().rev().find_map(line_age).unwrap_or(end);
     age.max(last).saturating_sub(end) < settle
+}
+
+/// A login that takes this long hangs (the slowest of 1,686 took 10 s) and holds up nobody else.
+const HANGS: Duration = Duration::from_secs(15);
+
+/// Whether the Studio that wrote `log` (None: none known), `age` after its process started, may still
+/// renew its sign-in, so that no other may start: until its log says how its login went or shows the
+/// sign-in page, `limit` at most, and `settle` after a login that went through. One under way at
+/// `limit`, begun late on a full CPU, holds on until it ends or [`HANGS`]. Pure.
+pub fn starting(log: Option<&str>, age: Duration, limit: Duration, settle: Duration) -> bool {
+    let Some(log) = log else { return age < limit };
+    if let Some(at) = under_way(log) {
+        return age < limit || age_at(log, at).is_some_and(|began| age < began + HANGS);
+    }
+    let told = log.contains(LOGIN_END) || matches!(sign_in_of(log), SignIn::Yes | SignIn::SignedOut);
+    busy(log, age, settle) || (age < limit && !told)
+}
+
+/// How old its process was when Studio wrote the line of `log` that holds the byte `at`.
+fn age_at(log: &str, at: usize) -> Option<Duration> {
+    let begin = log[..at].rfind('\n').map_or(0, |n| n + 1);
+    log[begin..].lines().next().and_then(line_age)
 }
 
 /// How old its process was when Studio wrote `line` (its second field). None: no line of a log.
@@ -260,10 +295,29 @@ pub fn own(dir: &Path, file: &Path, started: SystemTime) -> Option<PathBuf> {
 /// Studio's, and those of the servers and clients of a multiplayer test in it.
 pub fn named(dir: &Path, file: &Path, started: SystemTime) -> impl Iterator<Item = PathBuf> {
     let file = file.to_path_buf();
-    let since = started.checked_sub(GRAIN).unwrap_or(started);
+    made_since(dir, started).into_iter().map(|f| f.path).filter(move |p| text(p, 0, HEAD).is_some_and(|t| whose(&t, &file) == Whose::Own))
+}
+
+/// The logs of these processes (each with when it started), whatever they were started on: of
+/// those that have one yet that says which process writes it ([`pid_of`]).
+pub fn of_processes(dir: &Path, which: &[(u32, SystemTime)]) -> Vec<(u32, PathBuf)> {
+    let Some(first) = which.iter().map(|(_, started)| *started).min() else { return vec![] };
+    let logs: Vec<(u32, Found)> = made_since(dir, first).into_iter().filter_map(|f| Some((pid_of(&text(&f.path, 0, HEAD)?)?, f))).collect();
+    // (one made before the process started is an earlier process's of the same number)
+    let own = |(pid, started): &(u32, SystemTime)| logs.iter().find(|(p, f)| p == pid && f.made >= grain_before(*started)).map(|(_, f)| (*pid, f.path.clone()));
+    which.iter().filter_map(own).collect()
+}
+
+fn grain_before(started: SystemTime) -> SystemTime {
+    started.checked_sub(GRAIN).unwrap_or(started)
+}
+
+/// The logs made since `started`, newest first.
+fn made_since(dir: &Path, started: SystemTime) -> Vec<Found> {
+    let since = grain_before(started);
     let mut all: Vec<Found> = logs_in(dir).into_iter().filter(|f| f.made >= since).collect();
     all.sort_by_key(|f| std::cmp::Reverse(f.made));
-    all.into_iter().map(|f| f.path).filter(move |p| text(p, 0, HEAD).is_some_and(|t| whose(&t, &file) == Whose::Own))
+    all
 }
 
 /// Read at most this much of a log: the sign-in lines come in its first few seconds.
@@ -274,8 +328,8 @@ pub fn read(path: &Path) -> Option<String> {
     text(path, 0, READ_MAX)
 }
 
-/// The start of a log, for [`busy`] and [`pid_of`]: a login begins within the first 30 KB (1,766
-/// logs). Short enough to read while others wait.
+/// The start of a log, for [`busy`], [`starting`] and [`pid_of`]: a login begins within the first
+/// 30 KB (1,766 logs) and ends within 44 KB. Short enough to read while others wait.
 pub fn read_start(path: &Path) -> Option<String> {
     text(path, 0, 256 * 1024)
 }
@@ -399,6 +453,8 @@ pub(crate) mod tests {
         assert!(!of(&[START, "x login (automatic) [sta"]));
     }
 
+    const NO: &str = "2026-12-14T03:00:09.600Z,9.6,c218,6 [FLog::StudioTimingLog] Authenticated : NO\n";
+
     #[test]
     fn a_login_just_through_gets_a_moment_to_be_saved() {
         let s = Duration::from_secs_f64;
@@ -411,14 +467,71 @@ pub(crate) mod tests {
         assert!(!of(&[START, LOGIN, DONE, YES], 9.6));
         // nothing was saved
         assert!(!of(&[START, LOGIN, FAILED], 4.1) && !of(&[START, LOGIN, PAGE], 4.3) && !of(&[START], 2.1));
+        // that Studio starts over: its token is as new
+        assert!(of(&[START, LOGIN, DONE, NO], 11.4) && !of(&[START, LOGIN, DONE, NO], 11.6));
         // a line with no age
         assert!(!of(&["login [end][success]\n"], 1.0));
     }
 
+    /// Two Studios of the same second, both renewing: the second is told that the token is used up.
+    #[test]
+    fn the_next_studio_may_start_once_the_last_ones_login_is_over() {
+        let s = Duration::from_secs_f64;
+        let of = |parts: &[&str], age: f64| starting(Some(&parts.concat()), s(age), s(30.0), s(5.0));
+        // no log yet, or none that says anything of its login: the limit
+        assert!(starting(None, s(0.0), s(30.0), s(5.0)) && starting(None, s(29.9), s(30.0), s(5.0)));
+        assert!(!starting(None, s(30.0), s(30.0), s(5.0)));
+        assert!(of(&[""], 0.5) && of(&[START], 2.5) && of(&[START], 29.9) && !of(&[START], 30.0));
+        // logging in
+        assert!(of(&[START, LOGIN], 3.1) && of(&[START, LOGIN], 29.9) && !of(&[START, LOGIN], 30.0));
+        // and still at it past the limit (a full CPU), until that ends or hangs
+        const LATE: &str = "2026-12-14T03:00:28.000Z,28.0,c218,6,Info [FLog::StudioKeyEvents] login (automatic) [start]\n";
+        const LATE_DONE: &str = "2026-12-14T03:00:38.000Z,38.0,c218,6,Info [FLog::StudioKeyEvents] login [end][success]\n";
+        assert!(of(&[START, LATE], 30.0) && of(&[START, LATE], 42.9) && !of(&[START, LATE], 43.0));
+        assert!(of(&[START, LATE, LATE_DONE], 38.1) && of(&[START, LATE, LATE_DONE], 42.9) && !of(&[START, LATE, LATE_DONE], 43.1));
+        // through at 9.5 s, and 5 s for its token to be saved
+        assert!(of(&[START, LOGIN, DONE], 9.6) && of(&[START, LOGIN, DONE, YES], 14.4) && of(&[START, LOGIN, DONE, NO], 14.4));
+        assert!(!of(&[START, LOGIN, DONE], 14.6) && !of(&[START, LOGIN, DONE, YES], 14.6) && !of(&[START, LOGIN, DONE, NO], 14.6));
+        // nothing was saved: a login that failed, the sign-in page, the older dialog
+        assert!(!of(&[START, LOGIN, FAILED], 4.1) && !of(&[START, LOGIN, PAGE], 4.3) && !of(&[START, PAGE], 4.3));
+        assert!(!of(&[START, "x falling back to className: RBX::Studio::LoginDialog\n"], 4.0));
+        // the person signs in at that page
+        assert!(of(&[START, PAGE, LOGIN], 8.0) && of(&[START, PAGE, LOGIN, DONE], 10.0) && !of(&[START, PAGE, LOGIN, DONE], 15.0));
+        // a Studio that only says its place opened
+        assert!(!of(&[START, YES], 12.1));
+    }
+
+    const NAMES_4711: &str = "2026-12-14T03:00:00.800Z,0.8,x,6 [FLog::UIThreadNotifier] Constructing UIThreadNotifier for process '4711' with id 'x'\n";
+
     #[test]
     fn a_log_names_its_process() {
-        assert_eq!(pid_of("x\nt,0.8,x,6 [FLog::UIThreadNotifier] Constructing UIThreadNotifier for process '4711' with id 'x'\n"), Some(4711));
+        assert_eq!(pid_of(&["x\n", NAMES_4711].concat()), Some(4711));
         assert_eq!(pid_of(START), None);
+    }
+
+    /// Whatever it was started on, and never an earlier process's log that had the same number.
+    #[test]
+    fn a_processs_log_is_found_by_its_number_and_start() {
+        let dir = scratch("process");
+        let log = |n: &str, text: &str| {
+            let p = dir.join(format!("{n}_last.log"));
+            std::fs::write(&p, text).unwrap();
+            std::thread::sleep(Duration::from_millis(150)); // more than GRAIN
+            p
+        };
+        let first = SystemTime::now();
+        let old = log("1_Studio_a", NAMES_4711);
+        let second = SystemTime::now();
+        assert_eq!(of_processes(&dir, &[(4711, second)]), [], "an earlier process's log");
+        let new = log("2_Studio_a", &[NAMES_4711, START].concat());
+        let other = log("3_Studio_b", &NAMES_4711.replace("4711", "12"));
+        log("4_Studio_untold", START);
+        log("5_Player_x", NAMES_4711);
+        assert_eq!(of_processes(&dir, &[(4711, second), (12, second), (13, second)]), [(4711, new.clone()), (12, other)]);
+        assert_eq!(of_processes(&dir, &[(4711, first)]), [(4711, new.clone())], "the newest");
+        assert_eq!(of_processes(&dir, &[]), []);
+        assert_ne!(old, new);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Reads this PC's real logs (`GATE_STUDIO_LOGS` or Studio's folder) and prints counts and the
@@ -448,6 +561,45 @@ pub(crate) mod tests {
         }
         println!("{} end signing in: {signing:?}", signing.len());
         println!("read_start says otherwise: {differs}; login before the process is named: {late_pid}; process never named: {no_pid}");
+    }
+
+    /// Follows [`starting`] through this PC's real logs, a tenth of a second at a time, and prints when
+    /// each start would have let the next one go, whether a login began after that, and whether the
+    /// logs of the Studios that run now are found. Counts and seconds only, never a line of a log.
+    /// Starts nothing.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads the real Studio logs of this computer"]
+    fn when_the_real_starts_let_the_next_one_go() {
+        let dir = crate::studios::studio_logs_dir().unwrap();
+        let turns = crate::studios::StartTurns::default();
+        let (mut free, mut late, mut others) = (vec![], 0, 0);
+        for f in logs_in(&dir) {
+            let Some(whole) = read_start(&f.path) else { continue };
+            if pid_of(&text(&f.path, 0, HEAD).unwrap_or_default()).is_none() {
+                others += 1; // the installer's
+                continue;
+            }
+            // where each line ends, and how old its process was then
+            let mut lines: Vec<(Duration, usize, bool)> = vec![];
+            let mut end = 0;
+            for line in whole.split_inclusive('\n') {
+                end += line.len();
+                lines.push((line_age(line).or(lines.last().map(|(age, ..)| *age)).unwrap_or_default(), end, line.contains(LOGIN_START.0) && line.contains(LOGIN_START.1)));
+            }
+            let so_far = |age: Duration| lines.iter().take_while(|(a, ..)| *a <= age).last().map_or("", |(_, end, _)| &whole[..*end]);
+            let gone = (0..600).map(|n| Duration::from_millis(n * 100)).find(|age| !starting(Some(so_far(*age)), *age, turns.limit, turns.settle)).unwrap();
+            late += lines.iter().filter(|(age, _, login)| *login && *age > gone).count();
+            free.push(gone.as_secs_f64());
+        }
+        free.sort_by(f64::total_cmp);
+        let at = |f: f64| free[((f * free.len() as f64) as usize).min(free.len() - 1)];
+        println!("{} starts ({others} other logs) let the next one go: half by {} s, 90% by {} s, the last at {} s", free.len(), at(0.5), at(0.9), at(1.0));
+        println!("{late} logins began after that");
+        let running: Vec<(u32, SystemTime)> =
+            crate::runner::pids_named(crate::runner::STUDIO_PROCESS).unwrap().into_iter().filter_map(|p| Some((p, crate::runner::process_created(p).ok()?))).collect();
+        let t = std::time::Instant::now();
+        println!("{} Studios run, the logs of {} found in {:?}", running.len(), of_processes(&dir, &running).len(), t.elapsed());
     }
 
     #[test]

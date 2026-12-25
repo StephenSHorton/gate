@@ -1,14 +1,14 @@
-//! gate never stops a hidden Studio in the middle of its sign-in (`studios`, "Signing in"): the
-//! fake Studio (`examples/gate-fake-studio.rs`) with scripted logs, on a private desktop and a
-//! temporary home. Windows only: a Mac's kill waits by itself (`mac/src/sign_in.rs`).
+//! gate never stops a hidden Studio in the middle of its sign-in, nor starts one while another signs
+//! in (`studios`, "Signing in"): the fake Studio (`examples/gate-fake-studio.rs`) with scripted logs,
+//! on a private desktop and a temporary home. Windows only: on a Mac both go by `mac/src/sign_in.rs`.
 #![cfg(windows)]
 
 mod common;
 
 use common::{fake_studio, temp_folder, Watch};
-use gate::copies::{Copies, CopyEntry, NewCopy};
+use gate::copies::{Base, Copies, CopyEntry, NewCopy};
 use gate::runner::Budget;
-use gate::studios::{Config, Hold, Studios};
+use gate::studios::{Config, Hold, StartTurns, Studios};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,10 +20,14 @@ use std::time::{Duration, Instant};
 const STARTING: &str = "[FLog::StudioTimingLog] Authenticated : NO";
 const LOGIN: &str = "[FLog::StudioKeyEvents] login (automatic) [start]";
 const SIGNED_IN: &str = "[FLog::StudioKeyEvents] login [end][success]";
+const REFUSED: &str = "[FLog::StudioKeyEvents] login [end][failure]";
+const PAGE: &str = "[FLog::QuickSignInUtil] made up";
 
 /// A wait for a sign-in that never comes to its end in a test: a stop that takes this long waited
 /// where it shouldn't.
 const LONG: Duration = Duration::from_secs(600);
+/// How long a start waits at most where a thread stands in line for it: a test that fails still ends.
+const A_MINUTE: Duration = Duration::from_secs(60);
 /// Far more than any stop takes, far less than [`LONG`].
 const AT_ONCE: Duration = Duration::from_secs(200);
 
@@ -70,6 +74,33 @@ impl Rig {
         Studios::new(Copies::new(&self.home), self.cfg.clone())
     }
 
+    /// A save of place 1.
+    fn save(&self, name: &str, version: u64) -> Base {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        dom.insert(root, InstanceBuilder::new("Workspace").with_name(name));
+        dom.insert(root, InstanceBuilder::new("ServerStorage").with_name("ServerStorage"));
+        let mut bytes = vec![];
+        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        let write = |_: Option<u64>, tmp: &Path| {
+            std::fs::write(tmp, &bytes).unwrap();
+            Ok(Some(version))
+        };
+        self.copies.ensure_base(1, None, &|| Some(version), &write).unwrap()
+    }
+
+    /// Copy `id` of that save, as `gate copy new` makes it.
+    fn copy_of(&self, id: &str, base: &Base) -> CopyEntry {
+        let new = NewCopy { id: Some(id.into()), default_id: id.into(), place: 1, worktree: None, commit: None, project: None, made_by: None };
+        self.copies.create(&new, base).unwrap()
+    }
+
+    /// Studios take turns to start, as real ones do (`Config::load`).
+    fn turns(&mut self, limit: Duration, settle: Duration) {
+        self.cfg.start_turns = Some(StartTurns { limit, settle });
+    }
+
     /// The log of a Studio on copy `id`: its command line, then `lines`.
     fn log(&self, id: &str, name: &str, lines: &[&str]) -> Log {
         let path = self.home.join("logs").join(format!("{name}_Studio_x_last.log"));
@@ -104,6 +135,46 @@ impl Log {
 
 fn row(st: &Studios, id: &str) -> Value {
     st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone()
+}
+
+/// The line of its log in which a Studio names its process.
+fn names(pid: u64) -> String {
+    format!("[FLog::UIThreadNotifier] Constructing UIThreadNotifier for process '{pid}' with id 'x'")
+}
+
+/// Starts copy `id`: its Studio's process.
+fn up_pid(st: &Studios, id: &str) -> u64 {
+    let (code, v) = st.up(id);
+    assert_eq!(code, 200, "{v}");
+    v["pid"].as_u64().unwrap()
+}
+
+/// Stands in line for copy `id`'s Studio as the CLI does, asking again while serve answers with its
+/// place there.
+fn up_in_turn(st: &Studios, id: &str) -> (u16, Value) {
+    loop {
+        let r = st.up_wait(id, false, false, None);
+        if r.0 != 409 || !r.1["queue"].is_object() {
+            return r;
+        }
+    }
+}
+
+/// Until the first in line waits for another Studio's sign-in.
+fn until_in_line(st: &Studios) {
+    let t = Instant::now();
+    while st.list().1["queue"][0]["waitingFor"] != "sign-in" {
+        assert!(t.elapsed() < AT_ONCE, "nobody stood in line");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A start is refused for now, as Studio `pid` signs in, and nothing was started.
+fn waits_for(st: &Studios, id: &str, pid: u64) {
+    let (code, v) = st.up(id);
+    assert_eq!((code, &v["retry"], &v["waitingFor"]), (409, &json!(true), &json!("sign-in")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains(&format!("(pid {pid}) is still signing in")), "{v}");
+    assert_eq!(row(st, id)["state"], "down");
 }
 
 fn up(st: &Studios, id: &str) -> Watch {
@@ -428,23 +499,8 @@ fn below_the_hard_floor_a_sign_in_gets_less_time() {
 #[test]
 fn a_refresh_waits_for_a_sign_in_before_it_restarts_the_studio() {
     let rig = Rig::new("refresh");
-    let save = |name: &str, version: u64| {
-        use rbx_dom_weak::{InstanceBuilder, WeakDom};
-        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let root = dom.root_ref();
-        dom.insert(root, InstanceBuilder::new("Workspace").with_name(name));
-        dom.insert(root, InstanceBuilder::new("ServerStorage").with_name("ServerStorage"));
-        let mut bytes = vec![];
-        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
-        let write = |_: Option<u64>, tmp: &Path| {
-            std::fs::write(tmp, &bytes).unwrap();
-            Ok(Some(version))
-        };
-        rig.copies.ensure_base(1, None, &|| Some(version), &write).unwrap()
-    };
-    let older = save("A", 7);
-    let e = rig.copies.create(&NewCopy { id: Some("c".into()), default_id: "c".into(), place: 1, worktree: None, commit: None, project: None, made_by: None }, &older).unwrap();
-    let newer = save("B", 8);
+    let e = rig.copy_of("c", &rig.save("A", 7));
+    let newer = rig.save("B", 8);
     let before = std::fs::read(&e.file).unwrap();
     let st = rig.start();
     let w = up(&st, "c");
@@ -480,9 +536,8 @@ fn a_multiplayer_tests_sign_in_holds_up_the_stop_of_its_copy() {
         assert!(t.elapsed() < AT_ONCE, "the fake's child never reported");
         std::thread::sleep(Duration::from_millis(50));
     };
-    let named = |pid: u32| format!("[FLog::UIThreadNotifier] Constructing UIThreadNotifier for process '{pid}' with id 'x'");
-    rig.log("c", "1", &[&named(4), LOGIN]);
-    let log = rig.log("c", "2", &[&named(child), LOGIN]);
+    rig.log("c", "1", &[&names(4), LOGIN]);
+    let log = rig.log("c", "2", &[&names(child.into()), LOGIN]);
     std::thread::scope(|s| {
         let down = s.spawn(|| st.down("c"));
         assert!(!w.exited_within(ALIVE), "killed while its test signed in");
@@ -765,4 +820,274 @@ fn no_reclaim_while_a_studio_is_being_stopped() {
     assert!(wa.exited_within(GONE));
     assert_eq!(waiter.join().unwrap().0, 200);
     assert!(!wb.exited_within(Duration::from_millis(50)));
+}
+
+/// Two Studios that renew the sign-in at once sign the person out. So a start waits until the last
+/// one's log says that its login is through, and a moment more for its new token to be saved.
+#[test]
+fn a_start_waits_until_the_last_studios_sign_in_is_over() {
+    let mut rig = Rig::new("turn");
+    let settle = Duration::from_secs(4);
+    rig.turns(LONG, settle);
+    for id in ["a", "b", "c"] {
+        rig.copy(id, false);
+    }
+    let st = rig.start();
+    let a = up_pid(&st, "a");
+    let started = Instant::now();
+    waits_for(&st, "b", a); // no log yet
+    let log = rig.log("a", "1", &[STARTING]);
+    waits_for(&st, "b", a); // one that doesn't say whose it is
+    log.add(&names(a));
+    waits_for(&st, "b", a);
+    log.add(LOGIN);
+    waits_for(&st, "b", a);
+    let age = started.elapsed().as_secs_f64();
+    log.add_at(age, SIGNED_IN);
+    waits_for(&st, "b", a);
+    let t = Instant::now();
+    while st.up("b").0 != 200 {
+        assert!(t.elapsed() < AT_ONCE, "b never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // (the process is a little older than `started`)
+    let after = started.elapsed().as_secs_f64() - age;
+    assert!(after > settle.as_secs_f64() - 1.5, "b started {after} s after a's login");
+    // and the third waits for the second
+    let b = row(&st, "b")["pid"].as_u64().unwrap();
+    waits_for(&st, "c", b);
+}
+
+/// A login that failed, or the sign-in page, saved nothing the next start could miss; and one whose
+/// log never says how its login went holds nothing up past the limit.
+#[test]
+fn a_start_waits_no_longer_than_it_has_to() {
+    let mut rig = Rig::new("turn-over");
+    rig.turns(LONG, LONG);
+    rig.cfg.budget.max_studios = 5;
+    for id in ["failed", "page", "silent", "nolog", "last"] {
+        rig.copy(id, false);
+    }
+    let st = rig.start();
+    let pid = up_pid(&st, "failed");
+    rig.log("failed", "1", &[&names(pid), STARTING, LOGIN, REFUSED]);
+    let pid = up_pid(&st, "page");
+    rig.log("page", "2", &[&names(pid), STARTING, PAGE]);
+    let pid = up_pid(&st, "silent");
+    rig.log("silent", "3", &[&names(pid), STARTING]);
+    waits_for(&st, "nolog", pid);
+    drop(st);
+
+    rig.turns(Duration::from_secs(3), Duration::ZERO);
+    let st = rig.start();
+    let first = up_pid(&st, "nolog");
+    let t = Instant::now();
+    waits_for(&st, "last", first);
+    while st.up("last").0 != 200 {
+        assert!(t.elapsed() < AT_ONCE, "never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(t.elapsed() > Duration::from_secs(2), "started after {:?}", t.elapsed());
+}
+
+/// On a full CPU a login can begin late and still run when the limit is over: it holds up the next
+/// start until it ends.
+#[test]
+fn a_start_waits_for_a_login_that_runs_past_the_limit() {
+    let mut rig = Rig::new("turn-late");
+    let limit = Duration::from_millis(500);
+    rig.turns(limit, Duration::ZERO);
+    rig.copy("a", false);
+    rig.copy("b", false);
+    let st = rig.start();
+    let a = up_pid(&st, "a");
+    let log = rig.log("a", "1", &[&names(a), STARTING, LOGIN]);
+    std::thread::sleep(2 * limit);
+    waits_for(&st, "b", a);
+    log.add(SIGNED_IN);
+    up(&st, "b");
+}
+
+/// The person's own Studio takes its turn too, though serve doesn't hold it: here one that somebody
+/// started by hand (of stand-ins only those on this home's files count).
+#[test]
+fn a_start_waits_for_a_studio_that_gate_did_not_start() {
+    let mut rig = Rig::new("turn-person");
+    rig.turns(LONG, Duration::ZERO);
+    rig.copy("c", false);
+    let theirs = rig.home.join("theirs.rbxl");
+    let mut child = Command::new(fake_studio()).arg(&theirs).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let pid = u64::from(child.id());
+    let st = rig.start();
+    waits_for(&st, "c", pid);
+    // its log names its own file, or none
+    let path = rig.home.join("logs").join("1_Studio_x_last.log");
+    std::fs::write(&path, "terms\nCommand line:\nC:\\x\\RobloxStudioBeta.exe\n\n").unwrap();
+    let log = Log(path);
+    log.add(&names(pid));
+    log.add(LOGIN);
+    waits_for(&st, "c", pid);
+    log.add(SIGNED_IN);
+    up(&st, "c");
+    child.kill().unwrap();
+    let _ = child.wait();
+}
+
+/// `--wait` stands in line for it and starts by itself, without the Studios lock meanwhile.
+#[test]
+fn a_waiter_starts_by_itself_once_the_sign_in_is_over() {
+    let mut rig = Rig::new("turn-wait");
+    rig.turns(A_MINUTE, Duration::from_millis(500));
+    rig.cfg.queue_keep = LONG;
+    rig.copy("a", false);
+    rig.copy("b", false);
+    let st = rig.start();
+    let a = up_pid(&st, "a");
+    let log = rig.log("a", "1", &[&names(a), STARTING, LOGIN]);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| up_in_turn(&st, "b"));
+        until_in_line(&st);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!waiter.is_finished() && row(&st, "b")["state"] == "down", "b started while a signed in");
+        log.add(SIGNED_IN);
+        let t = Instant::now();
+        let (code, v) = waiter.join().unwrap();
+        assert_eq!((code, &v["alreadyUp"]), (200, &json!(false)), "{v}");
+        assert!(t.elapsed() < A_MINUTE / 2, "b waited for a's age, not its sign-in");
+    });
+}
+
+/// The first in line starts next, not whoever asks first once the sign-in is over.
+#[test]
+fn a_waiter_starts_before_those_behind_it() {
+    let mut rig = Rig::new("turn-order");
+    rig.turns(A_MINUTE, Duration::ZERO);
+    rig.cfg.queue_keep = LONG;
+    for id in ["a", "b", "c"] {
+        rig.copy(id, false);
+    }
+    let st = rig.start();
+    let a = up_pid(&st, "a");
+    let log = rig.log("a", "1", &[&names(a), STARTING, LOGIN]);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| up_in_turn(&st, "b"));
+        until_in_line(&st);
+        log.add(SIGNED_IN);
+        // b looks once a second, c right now
+        let (code, v) = st.up("c");
+        assert_eq!((code, &v["waitingFor"]), (409, &json!("sign-in")), "c went before b: {v}");
+        let (code, v) = waiter.join().unwrap();
+        assert_eq!((code, &v["alreadyUp"]), (200, &json!(false)), "{v}");
+    });
+    waits_for(&st, "c", row(&st, "b")["pid"].as_u64().unwrap());
+}
+
+/// Two `gate test` runs of the same moment: their Studios start one after the other.
+#[test]
+fn two_test_runs_of_one_moment_start_one_after_the_other() {
+    let mut rig = Rig::new("turn-two");
+    rig.turns(A_MINUTE, Duration::from_millis(500));
+    rig.copy("t1", true);
+    rig.copy("t2", true);
+    let st = &rig.start();
+    let pid = |id: &str| row(st, id)["pid"].as_u64();
+    std::thread::scope(|s| {
+        let runs = ["t1", "t2"].map(|id| s.spawn(move || st.up_in_line(id, false, false, None, &|| true, &|_| {})));
+        let t = Instant::now();
+        let first = loop {
+            if let Some(id) = ["t1", "t2"].into_iter().find(|id| pid(id).is_some()) {
+                break id;
+            }
+            assert!(t.elapsed() < AT_ONCE, "neither started");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let second = if first == "t1" { "t2" } else { "t1" };
+        let log = rig.log(first, "1", &[&names(pid(first).unwrap()), STARTING, LOGIN]);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(pid(second), None, "both started at once");
+        log.add(SIGNED_IN);
+        let t = Instant::now();
+        for r in runs {
+            let (code, v) = r.join().unwrap();
+            assert_eq!(code, 200, "{v}");
+        }
+        assert!(pid(second).is_some());
+        assert!(t.elapsed() < A_MINUTE / 2, "{second} waited for {first}'s age, not its sign-in");
+    });
+}
+
+/// The restart of a refresh is a start: it waits while another Studio signs in, `sign_in_cap` at
+/// most, and never for the young Studio it is about to replace.
+#[test]
+fn a_refresh_waits_for_another_studios_sign_in() {
+    let mut rig = Rig::new("turn-refresh");
+    rig.turns(LONG, Duration::ZERO);
+    let cap = Duration::from_millis(1500);
+    rig.cfg.sign_in_cap = cap;
+    let e = rig.copy_of("c", &rig.save("A", 7));
+    rig.copy("other", false);
+    let [newer, newest] = [("B", 8), ("C", 9)].map(|(name, version)| rig.save(name, version));
+    let before = std::fs::read(&e.file).unwrap();
+    let st = rig.start();
+    let c = up_pid(&st, "c");
+    rig.log("c", "1", &[&names(c), STARTING, LOGIN, SIGNED_IN]);
+    let other = up_pid(&st, "other");
+    let log = rig.log("other", "2", &[&names(other), STARTING, LOGIN]);
+    let t = Instant::now();
+    let (code, v) = st.refresh("c", &newer.sha256, Some(8));
+    assert_eq!((code, &v["retry"], &v["waitingFor"]), (409, &json!(true), &json!("sign-in")), "{v}");
+    assert!(t.elapsed() >= cap, "{:?}", t.elapsed());
+    assert_eq!((row(&st, "c")["pid"].as_u64(), std::fs::read(&e.file).unwrap()), (Some(c), before), "nothing was changed");
+    std::thread::scope(|s| {
+        let refresh = s.spawn(|| st.refresh("c", &newer.sha256, Some(8)));
+        std::thread::sleep(Duration::from_millis(300));
+        log.add(SIGNED_IN);
+        let (code, v) = refresh.join().unwrap();
+        assert_eq!((code, &v["restarted"]), (200, &json!(true)), "{v}");
+    });
+    // c's own Studio is new and has no log yet
+    let (code, v) = st.refresh("c", &newest.sha256, Some(9));
+    assert_eq!((code, &v["restarted"]), (200, &json!(true)), "{v}");
+}
+
+/// The watchdog starts a Studio once more after a boot timeout. Of two that run out of time in the
+/// same pass, the second waits for the first one's sign-in, on its old Studio.
+#[test]
+fn boot_retries_go_one_after_the_other() {
+    let mut rig = Rig::new("turn-retry");
+    rig.copy("a", false);
+    rig.copy("b", false);
+    rig.cfg.boot_timeout = Duration::from_millis(600);
+    rig.cfg.sign_in_cap = A_MINUTE;
+    rig.turns(LONG, Duration::ZERO);
+    let st = rig.start();
+    let old_a = up_pid(&st, "a");
+    rig.log("a", "1", &[&names(old_a), STARTING, LOGIN, SIGNED_IN]);
+    let old_b = up_pid(&st, "b");
+    rig.log("b", "2", &[&names(old_b), STARTING, LOGIN, SIGNED_IN]);
+    let b = Watch::new(old_b as u32);
+    let pid = |id: &str| row(&st, id)["pid"].as_u64().unwrap();
+    let t = Instant::now();
+    while pid("a") == old_a {
+        assert!(t.elapsed() < AT_ONCE, "a's boot never timed out: {}", row(&st, "a"));
+        st.tick();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let new_a = pid("a");
+    // (while it logs in its own time doesn't run out)
+    let log = rig.log("a", "3", &[&names(new_a), STARTING, LOGIN]);
+    for _ in 0..5 {
+        st.tick();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(pid("b"), old_b, "b started again while a signed in");
+    assert!(!b.exited_within(ALIVE), "b was stopped though it can't start yet");
+    log.add(SIGNED_IN);
+    let t = Instant::now();
+    while pid("b") == old_b {
+        assert!(t.elapsed() < AT_ONCE, "b never started again: {}", row(&st, "b"));
+        st.tick();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(b.exited_within(GONE));
 }
