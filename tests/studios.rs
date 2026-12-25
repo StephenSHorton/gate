@@ -2196,6 +2196,59 @@ fn a_broken_studio_folder_is_made_again_and_the_retry_is_muted() {
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
+/// Two hang from a broken folder, and the second one's retry waits for the first one's sign-in: until
+/// its turn no pass looks at the folder again, or says again that it was broken.
+#[cfg(windows)]
+#[test]
+fn a_retry_that_waits_its_turn_leaves_the_studio_folder_alone() {
+    const LOGIN: &str = "[FLog::StudioKeyEvents] login (automatic) [start]";
+    let home = tmp("own-mend-turn").join(".gate");
+    let minute = Duration::from_secs(60);
+    let (st, _) = muted_serve(&home, &["a", "b"], |c| {
+        c.start_turns = Some(gate::studios::StartTurns { limit: minute, settle: Duration::ZERO });
+        c.sign_in_cap = minute;
+    });
+    let log = |name: &str, id: &str, pid: u32, lines: &[&str]| {
+        let names = format!("[FLog::UIThreadNotifier] Constructing UIThreadNotifier for process '{pid}' with id 'x'");
+        studio_log(&home.join("logs"), name, &Copies::new(&home).file(id), &[&[names.as_str(), LOGIN], lines].concat());
+    };
+    let pid = |id: &str| pid_of(&state_of(&st, id));
+    let old = ["a", "b"].map(|id| {
+        let (code, v) = st.up(id);
+        assert_eq!(code, 200, "{v}");
+        log(id, id, pid_of(&v), &[SIGNED_IN]);
+        pid_of(&v)
+    });
+    let root = gate::studio_dir::root(&home);
+    std::fs::remove_file(root.join("version-test").join("content").join("sounds").join("a.ogg")).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    let warned = || st.events.json_since(0).to_string().matches("was broken (").count();
+    let t = Instant::now();
+    while pid("a") == old[0] {
+        assert!(t.elapsed() < minute, "a never started again: {}", state_of(&st, "a"));
+        st.tick();
+    }
+    let new = pid("a");
+    log("a2", "a", new, &[]);
+    let before = warned();
+    assert!(before > 0, "{}", st.events.json_since(0));
+    for _ in 0..3 {
+        st.tick();
+    }
+    assert_eq!((pid("a"), pid("b")), (new, old[1]), "b waits");
+    assert_eq!(warned(), before, "looked again: {}", st.events.json_since(0));
+    log("a2", "a", new, &[SIGNED_IN]);
+    let t = Instant::now();
+    while pid("b") == old[1] {
+        assert!(t.elapsed() < minute, "b never started again: {}", state_of(&st, "b"));
+        st.tick();
+    }
+    assert_eq!(runs_in(pid("b")), root.join("version-test.2"));
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
 /// With no own Studio folder to be had a start fails, with the reason, and nothing runs; it works
 /// again as soon as the cause is gone. Only `--sound` starts one with sound, and says so loudly.
 #[cfg(windows)]

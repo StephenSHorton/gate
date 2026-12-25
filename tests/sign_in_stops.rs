@@ -149,6 +149,26 @@ fn up_pid(st: &Studios, id: &str) -> u64 {
     v["pid"].as_u64().unwrap()
 }
 
+/// Stands in line for copy `id`'s Studio as the CLI does, asking again while serve answers with its
+/// place there.
+fn up_in_turn(st: &Studios, id: &str) -> (u16, Value) {
+    loop {
+        let r = st.up_wait(id, false, false, None);
+        if r.0 != 409 || !r.1["queue"].is_object() {
+            return r;
+        }
+    }
+}
+
+/// Until the first in line waits for another Studio's sign-in.
+fn until_in_line(st: &Studios) {
+    let t = Instant::now();
+    while st.list().1["queue"][0]["waitingFor"] != "sign-in" {
+        assert!(t.elapsed() < AT_ONCE, "nobody stood in line");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A start is refused for now, as Studio `pid` signs in, and nothing was started.
 fn waits_for(st: &Studios, id: &str, pid: u64) {
     let (code, v) = st.up(id);
@@ -870,6 +890,24 @@ fn a_start_waits_no_longer_than_it_has_to() {
     assert!(t.elapsed() > Duration::from_secs(2), "started after {:?}", t.elapsed());
 }
 
+/// On a full CPU a login can begin late and still run when the limit is over: it holds up the next
+/// start until it ends.
+#[test]
+fn a_start_waits_for_a_login_that_runs_past_the_limit() {
+    let mut rig = Rig::new("turn-late");
+    let limit = Duration::from_millis(500);
+    rig.turns(limit, Duration::ZERO);
+    rig.copy("a", false);
+    rig.copy("b", false);
+    let st = rig.start();
+    let a = up_pid(&st, "a");
+    let log = rig.log("a", "1", &[&names(a), STARTING, LOGIN]);
+    std::thread::sleep(2 * limit);
+    waits_for(&st, "b", a);
+    log.add(SIGNED_IN);
+    up(&st, "b");
+}
+
 /// The person's own Studio takes its turn too, though serve doesn't hold it: here one that somebody
 /// started by hand (of stand-ins only those on this home's files count).
 #[test]
@@ -907,18 +945,8 @@ fn a_waiter_starts_by_itself_once_the_sign_in_is_over() {
     let a = up_pid(&st, "a");
     let log = rig.log("a", "1", &[&names(a), STARTING, LOGIN]);
     std::thread::scope(|s| {
-        // c waits as the CLI does, asking again while serve answers with its place in line
-        let waiter = s.spawn(|| loop {
-            let r = st.up_wait("b", false, false, None);
-            if r.0 != 409 || !r.1["queue"].is_object() {
-                return r;
-            }
-        });
-        let t = Instant::now();
-        while st.list().1["queue"][0]["waitingFor"] != "sign-in" {
-            assert!(t.elapsed() < AT_ONCE && !waiter.is_finished(), "b never stood in line");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let waiter = s.spawn(|| up_in_turn(&st, "b"));
+        until_in_line(&st);
         std::thread::sleep(Duration::from_millis(1500));
         assert!(!waiter.is_finished() && row(&st, "b")["state"] == "down", "b started while a signed in");
         log.add(SIGNED_IN);
@@ -927,6 +955,31 @@ fn a_waiter_starts_by_itself_once_the_sign_in_is_over() {
         assert_eq!((code, &v["alreadyUp"]), (200, &json!(false)), "{v}");
         assert!(t.elapsed() < A_MINUTE / 2, "b waited for a's age, not its sign-in");
     });
+}
+
+/// The first in line starts next, not whoever asks first once the sign-in is over.
+#[test]
+fn a_waiter_starts_before_those_behind_it() {
+    let mut rig = Rig::new("turn-order");
+    rig.turns(A_MINUTE, Duration::ZERO);
+    rig.cfg.queue_keep = LONG;
+    for id in ["a", "b", "c"] {
+        rig.copy(id, false);
+    }
+    let st = rig.start();
+    let a = up_pid(&st, "a");
+    let log = rig.log("a", "1", &[&names(a), STARTING, LOGIN]);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| up_in_turn(&st, "b"));
+        until_in_line(&st);
+        log.add(SIGNED_IN);
+        // b looks once a second, c right now
+        let (code, v) = st.up("c");
+        assert_eq!((code, &v["waitingFor"]), (409, &json!("sign-in")), "c went before b: {v}");
+        let (code, v) = waiter.join().unwrap();
+        assert_eq!((code, &v["alreadyUp"]), (200, &json!(false)), "{v}");
+    });
+    waits_for(&st, "c", row(&st, "b")["pid"].as_u64().unwrap());
 }
 
 /// Two `gate test` runs of the same moment: their Studios start one after the other.
@@ -1005,14 +1058,14 @@ fn boot_retries_go_one_after_the_other() {
     rig.copy("a", false);
     rig.copy("b", false);
     rig.cfg.boot_timeout = Duration::from_millis(600);
+    rig.cfg.sign_in_cap = A_MINUTE;
     rig.turns(LONG, Duration::ZERO);
     let st = rig.start();
     let old_a = up_pid(&st, "a");
-    let log = rig.log("a", "1", &[&names(old_a), STARTING, LOGIN, SIGNED_IN]);
+    rig.log("a", "1", &[&names(old_a), STARTING, LOGIN, SIGNED_IN]);
     let old_b = up_pid(&st, "b");
     rig.log("b", "2", &[&names(old_b), STARTING, LOGIN, SIGNED_IN]);
     let b = Watch::new(old_b as u32);
-    drop(log);
     let pid = |id: &str| row(&st, id)["pid"].as_u64().unwrap();
     let t = Instant::now();
     while pid("a") == old_a {
@@ -1021,13 +1074,15 @@ fn boot_retries_go_one_after_the_other() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let new_a = pid("a");
+    // (while it logs in its own time doesn't run out)
+    let log = rig.log("a", "3", &[&names(new_a), STARTING, LOGIN]);
     for _ in 0..5 {
         st.tick();
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(pid("b"), old_b, "b started again while a signed in");
     assert!(!b.exited_within(ALIVE), "b was stopped though it can't start yet");
-    rig.log("a", "3", &[&names(new_a), STARTING, LOGIN, SIGNED_IN]);
+    log.add(SIGNED_IN);
     let t = Instant::now();
     while pid("b") == old_b {
         assert!(t.elapsed() < AT_ONCE, "b never started again: {}", row(&st, "b"));

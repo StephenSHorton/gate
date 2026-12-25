@@ -68,9 +68,9 @@
 //! One start at a time: two Studios that renew that token at once sign the person out too. So no start
 //! (`up`, a boot retry, the restart of a refresh) goes through while another Studio, gate's or the
 //! person's, may be signing in ([`Studios::signing_in`]; `Config.start_turns` on Windows): `409 retry`
-//! with `waitingFor: "sign-in"`, which the CLI waits for without `--wait` too. gate can't hold back
-//! the person's own starts, nor the server and clients of a multiplayer test, which Studio starts
-//! together.
+//! with `waitingFor: "sign-in"`, which the CLI waits for without `--wait` too. The first in line
+//! starts next. gate can't hold back the person's own starts, nor the server and clients of a
+//! multiplayer test, which Studio starts together.
 //!
 //! Handover (design "Serve without restarts"): `gate serve stop --handover` calls
 //! [`Studios::hand_over`], which leaves every copy's job handle inside its own Studio
@@ -324,9 +324,9 @@ const STOP_GRACE: Duration = Duration::from_secs(15);
 /// A search for a Studio's log that found none holds this long.
 const LOOK_HOLDS: Duration = Duration::from_secs(1);
 
-/// The server and clients of a multiplayer test log in within this after they start (78 s at most in
-/// 110 logs).
-const TEST_LOGINS: Duration = Duration::from_secs(180);
+/// Studios log in within this after they start, on a full CPU too (the server and clients of
+/// multiplayer tests within 78 s in 110 logs).
+const LOGINS: Duration = Duration::from_secs(180);
 
 /// Studios ended because their window wouldn't stay hidden before serve starts no more (macOS).
 const MAX_SHOW_KILLS: u32 = 2;
@@ -1458,7 +1458,17 @@ impl Studios {
         if let Some(pid) = self.signing_in(None) {
             let e = format!(
                 "another Studio (pid {pid}) is still signing in to Roblox. Two that sign in at once can sign the person out, \
-                 so gate starts {id} in a moment (at most about 30 s after the other started). Run this again, or use --wait."
+                 so gate starts {id} once that is over, usually in a few seconds. Run this again, or use --wait."
+            );
+            return Judged::Reply((409, json!({"error": e, "retry": true, "waitingFor": runner::SIGN_IN})));
+        }
+        // First come, first served: one ahead that waited for the same looks again within QUEUE_LOOK.
+        let mut ahead = live[..at].iter().map(|&i| &inner.queue.entries[i]);
+        if let Some(e) = ahead.find(|e| e.id != id && e.waiting_for == runner::SIGN_IN) {
+            let e = format!(
+                "{} is ahead in line. Studios start one after another, as two that sign in at once can sign the person out, \
+                 so gate starts {id} after it. Run this again, or use --wait.",
+                noun(&e.id)
             );
             return Judged::Reply((409, json!({"error": e, "retry": true, "waitingFor": runner::SIGN_IN})));
         }
@@ -1655,7 +1665,7 @@ impl Studios {
                 // (when an earlier serve started an adopted one is only known from its process)
                 let began = if h.adopted { created_at(h.job.pid()).unwrap_or(h.started_at) } else { h.started_at };
                 let boots = h.state == CopyState::Booting;
-                let lately = SystemTime::now().checked_sub(TEST_LOGINS).unwrap_or(began);
+                let lately = SystemTime::now().checked_sub(LOGINS).unwrap_or(began);
                 (id.clone(), h.seq, boots, if boots { began } else { began.max(lately) })
             })
             .collect()
@@ -1904,11 +1914,13 @@ impl Studios {
         self.start_logs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The Studio processes young enough to hold up a start (`Config.start_turns`), gate's, the
-    /// person's and another serve's, with when each started. Of stand-ins only those on this gate
-    /// home's files: tests run side by side.
+    /// The Studio processes young enough to log in ([`LOGINS`]) and so to hold up a start
+    /// (`Config.start_turns`), gate's, the person's and another serve's, with when each started. Of
+    /// stand-ins only those on this gate home's files: tests run side by side.
     fn young_studios(&self) -> Vec<(u32, SystemTime)> {
-        let Some(turns) = self.cfg.start_turns else { return vec![] };
+        if self.cfg.start_turns.is_none() {
+            return vec![];
+        }
         let name = self.exe_name();
         let pids: Vec<u32> = if self.cfg.exe.is_none() {
             runner::pids_named(&name).unwrap_or_default()
@@ -1918,7 +1930,7 @@ impl Studios {
             all.into_iter().filter(|(_, line)| line.contains(&home)).map(|(pid, _)| pid).collect()
         };
         // (one from the future: the clock was set back, and that holds nothing up)
-        let young = |at: &SystemTime| at.elapsed().is_ok_and(|age| age < turns.limit + turns.settle);
+        let young = |at: &SystemTime| at.elapsed().is_ok_and(|age| age < LOGINS);
         pids.into_iter().filter_map(|pid| Some((pid, created_at(pid).filter(young)?))).collect()
     }
 
@@ -1944,6 +1956,7 @@ impl Studios {
     fn signing_in(&self, but: Option<u32>) -> Option<u32> {
         #[cfg(target_os = "macos")]
         {
+            // (there `but` counts too: nothing else has a refresh wait for its login)
             let _ = but;
             self.studio_exe().ok().and_then(|exe| gate_mac::sign_in::starting_now(&exe, &self.exe_name()))
         }
@@ -2748,6 +2761,12 @@ impl Studios {
         out
     }
 
+    /// Whether `l` is to start once more and can't yet: that is a start too, so it waits, on its old
+    /// Studio, while another one signs in.
+    fn retry_waits(&self, inner: &Inner, l: &Late) -> bool {
+        l.again() && inner.signed_out.is_none() && self.signing_in(inner.held.get(&l.id).map(|h| h.job.pid())).is_some()
+    }
+
     /// Kills the Studios that ran out of time booting, and starts each that hung for the first time
     /// once more (the first start of a newly updated Studio can hang loading plugins; the retry then
     /// boots in seconds), in the same lock hold, so nothing in between sees the copy without a
@@ -2765,10 +2784,10 @@ impl Studios {
             if self.put_off(&mut inner, id, self.cfg.sign_in_cap) {
                 continue;
             }
-            let again = l.again() && inner.signed_out.is_none();
-            if again && self.signing_in(inner.held.get(id).map(|h| h.job.pid())).is_some() {
-                continue; // the retry is a start too: at a later pass
+            if self.retry_waits(&inner, &l) {
+                continue;
             }
+            let again = l.again() && inner.signed_out.is_none();
             let mut why = self.boot_timeout_message(&l, again);
             if let Some(m) = mended.get(id) {
                 why += &format!(". gate's own Studio folder was broken ({m}), so gate made a new one");
@@ -2889,6 +2908,8 @@ impl Studios {
                 inner = self.look_again(inner, &l.id);
             }
             late.retain(|l| !self.put_off(&mut inner, &l.id, self.cfg.sign_in_cap));
+            // a retry whose turn hasn't come is for a later pass, folder and all
+            late.retain(|l| !self.retry_waits(&inner, l));
             // Looking at gate's Studio folder takes a while: not under the lock.
             // A muted retry needs the folder of the Studio that is current now: the first start may have
             // been an older one's, or an earlier serve's that had none (adopted).
@@ -3821,6 +3842,8 @@ mod tests {
         let cfg = Config::load(&home).unwrap();
         assert_eq!((cfg.reclaim.linger_ms, cfg.reclaim.play_idle_ms, cfg.reclaim.world_quiet_ms), (30_000, 120_000, 0));
         assert_eq!(cfg.budget.max_studios, 2, "the budget's own keys still load");
+        let turns = StartTurns { limit: Duration::from_secs(30), settle: Duration::from_secs(5) };
+        assert_eq!(cfg.start_turns, (cfg!(windows) && cfg.exe.is_none()).then_some(turns), "real Studios start one after another");
         let mut cfg = cfg;
         cfg.free_ram = Arc::new(|| Ok(64 * 1024));
         let st = Studios::new(Copies::new(&home), cfg);

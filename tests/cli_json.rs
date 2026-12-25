@@ -384,6 +384,26 @@ fn studio_up_waits_unasked_only_for_another_studios_sign_in() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// With `--wait`, `--wait-secs` is the most it waits, for another Studio's sign-in too.
+#[test]
+fn studio_up_wait_ends_with_its_own_time_while_another_studio_signs_in() {
+    let home = temp_home("sign-in-wait-secs");
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port().to_string();
+    // (not joined: on a slow PC the time is up before the second ask)
+    std::thread::spawn(move || {
+        let queue = json!({"position": 1, "of": 1, "waitingFor": "sign-in", "since": "2026-12-24T00:00:00Z", "ahead": []});
+        let no = json!({"error": "another Studio (pid 7) is still signing in", "retry": true, "waitingFor": "sign-in", "queue": queue});
+        answer_once(&l, 409, &no);
+        std::thread::sleep(Duration::from_millis(1100));
+        answer_once(&l, 409, &no);
+    });
+    let (code, v, err) = run(&home, &home, &["studio", "up", "gym", "--wait", "--wait-secs", "1", "--json", "--port", &port], &[]);
+    // a third ask would find no serve
+    assert_eq!((code, v["error"].as_str()), (1, Some("another Studio (pid 7) is still signing in")), "{v} {err}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 // ---------------------------------------------------------------------------------------------
 // gate world stale: git and files only, no serve (a dead port all the same)
 

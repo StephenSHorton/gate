@@ -78,13 +78,18 @@ pub fn sign_in_of(log: &str) -> SignIn {
 const LOGIN_START: (&str, &str) = ("login (", "[start]");
 const LOGIN_END: &str = "login [end]";
 
-/// Whether a sign-in is under way at the end of `log`: begun, not ended, and no sign-in page shown
-/// since. Pure.
-pub fn signing_in(log: &str) -> bool {
+/// Where the login begins that is under way at the end of `log`: begun, not ended, and no sign-in
+/// page shown since.
+fn under_way(log: &str) -> Option<usize> {
     let line = |at: usize| log[at..].lines().next().unwrap_or_default();
-    let Some(start) = log.rmatch_indices(LOGIN_START.0).map(|(at, _)| at).find(|at| line(*at).contains(LOGIN_START.1)) else { return false };
+    let start = log.rmatch_indices(LOGIN_START.0).map(|(at, _)| at).find(|at| line(*at).contains(LOGIN_START.1))?;
     let since = &log[start..];
-    !since.contains(LOGIN_END) && !SIGNED_OUT.iter().any(|m| since.contains(m))
+    (!since.contains(LOGIN_END) && !SIGNED_OUT.iter().any(|m| since.contains(m))).then_some(start)
+}
+
+/// Whether a sign-in is under way at the end of `log`. Pure.
+pub fn signing_in(log: &str) -> bool {
+    under_way(log).is_some()
 }
 
 /// Whether the Studio that wrote `log`, `age` after its process started, must not be stopped yet:
@@ -94,23 +99,36 @@ pub fn busy(log: &str, age: Duration, settle: Duration) -> bool {
     if signing_in(log) {
         return true;
     }
-    if sign_in_of(log) != SignIn::Yes {
+    // (a NO after it, that Studio starting over, changes nothing about the token)
+    if sign_in_of(log) == SignIn::SignedOut {
         return false;
     }
-    let Some(done) = log.rfind(LOGIN_DONE) else { return false };
-    let begin = log[..done].rfind('\n').map_or(0, |n| n + 1);
-    let Some(end) = log[begin..].lines().next().and_then(line_age) else { return false };
+    let Some(end) = log.rfind(LOGIN_DONE).and_then(|at| age_at(log, at)) else { return false };
     // the age, or what it wrote since
     let last = log.lines().rev().find_map(line_age).unwrap_or(end);
     age.max(last).saturating_sub(end) < settle
 }
 
+/// A login that takes this long hangs (the slowest of 1,686 took 10 s) and holds up nobody else.
+const HANGS: Duration = Duration::from_secs(15);
+
 /// Whether the Studio that wrote `log` (None: none known), `age` after its process started, may still
 /// renew its sign-in, so that no other may start: until its log says how its login went or shows the
-/// sign-in page, `limit` at most, and `settle` after a login that went through. Pure.
+/// sign-in page, `limit` at most, and `settle` after a login that went through. One under way at
+/// `limit`, begun late on a full CPU, holds on until it ends or [`HANGS`]. Pure.
 pub fn starting(log: Option<&str>, age: Duration, limit: Duration, settle: Duration) -> bool {
-    let told = |l: &str| l.contains(LOGIN_END) || matches!(sign_in_of(l), SignIn::Yes | SignIn::SignedOut);
-    log.is_some_and(|l| busy(l, age, settle)) || (age < limit && !log.is_some_and(told))
+    let Some(log) = log else { return age < limit };
+    if let Some(at) = under_way(log) {
+        return age < limit || age_at(log, at).is_some_and(|began| age < began + HANGS);
+    }
+    let told = log.contains(LOGIN_END) || matches!(sign_in_of(log), SignIn::Yes | SignIn::SignedOut);
+    busy(log, age, settle) || (age < limit && !told)
+}
+
+/// How old its process was when Studio wrote the line of `log` that holds the byte `at`.
+fn age_at(log: &str, at: usize) -> Option<Duration> {
+    let begin = log[..at].rfind('\n').map_or(0, |n| n + 1);
+    log[begin..].lines().next().and_then(line_age)
 }
 
 /// How old its process was when Studio wrote `line` (its second field). None: no line of a log.
@@ -435,6 +453,8 @@ pub(crate) mod tests {
         assert!(!of(&[START, "x login (automatic) [sta"]));
     }
 
+    const NO: &str = "2026-12-14T03:00:09.600Z,9.6,c218,6 [FLog::StudioTimingLog] Authenticated : NO\n";
+
     #[test]
     fn a_login_just_through_gets_a_moment_to_be_saved() {
         let s = Duration::from_secs_f64;
@@ -447,6 +467,8 @@ pub(crate) mod tests {
         assert!(!of(&[START, LOGIN, DONE, YES], 9.6));
         // nothing was saved
         assert!(!of(&[START, LOGIN, FAILED], 4.1) && !of(&[START, LOGIN, PAGE], 4.3) && !of(&[START], 2.1));
+        // that Studio starts over: its token is as new
+        assert!(of(&[START, LOGIN, DONE, NO], 11.4) && !of(&[START, LOGIN, DONE, NO], 11.6));
         // a line with no age
         assert!(!of(&["login [end][success]\n"], 1.0));
     }
@@ -460,11 +482,16 @@ pub(crate) mod tests {
         assert!(starting(None, s(0.0), s(30.0), s(5.0)) && starting(None, s(29.9), s(30.0), s(5.0)));
         assert!(!starting(None, s(30.0), s(30.0), s(5.0)));
         assert!(of(&[""], 0.5) && of(&[START], 2.5) && of(&[START], 29.9) && !of(&[START], 30.0));
-        // logging in, even past the limit (a full CPU)
-        assert!(of(&[START, LOGIN], 3.1) && of(&[START, LOGIN], 31.0));
+        // logging in
+        assert!(of(&[START, LOGIN], 3.1) && of(&[START, LOGIN], 29.9) && !of(&[START, LOGIN], 30.0));
+        // and still at it past the limit (a full CPU), until that ends or hangs
+        const LATE: &str = "2026-12-14T03:00:28.000Z,28.0,c218,6,Info [FLog::StudioKeyEvents] login (automatic) [start]\n";
+        const LATE_DONE: &str = "2026-12-14T03:00:38.000Z,38.0,c218,6,Info [FLog::StudioKeyEvents] login [end][success]\n";
+        assert!(of(&[START, LATE], 30.0) && of(&[START, LATE], 42.9) && !of(&[START, LATE], 43.0));
+        assert!(of(&[START, LATE, LATE_DONE], 38.1) && of(&[START, LATE, LATE_DONE], 42.9) && !of(&[START, LATE, LATE_DONE], 43.1));
         // through at 9.5 s, and 5 s for its token to be saved
-        assert!(of(&[START, LOGIN, DONE], 9.6) && of(&[START, LOGIN, DONE, YES], 14.4));
-        assert!(!of(&[START, LOGIN, DONE], 14.6) && !of(&[START, LOGIN, DONE, YES], 14.6));
+        assert!(of(&[START, LOGIN, DONE], 9.6) && of(&[START, LOGIN, DONE, YES], 14.4) && of(&[START, LOGIN, DONE, NO], 14.4));
+        assert!(!of(&[START, LOGIN, DONE], 14.6) && !of(&[START, LOGIN, DONE, YES], 14.6) && !of(&[START, LOGIN, DONE, NO], 14.6));
         // nothing was saved: a login that failed, the sign-in page, the older dialog
         assert!(!of(&[START, LOGIN, FAILED], 4.1) && !of(&[START, LOGIN, PAGE], 4.3) && !of(&[START, PAGE], 4.3));
         assert!(!of(&[START, "x falling back to className: RBX::Studio::LoginDialog\n"], 4.0));

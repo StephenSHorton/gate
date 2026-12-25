@@ -4528,6 +4528,12 @@ fn studio_up(id: &str, sound: bool, force: bool, wait: bool, wait_for: Duration,
     // the last answer said serve is stopping or handing over: until the next serve listens, a
     // failed connection is a wait too
     let mut serve_gone = false;
+    // (another Studio's sign-in takes seconds, so that is waited for without --wait too)
+    let most = |v: &Value| match v["waitingFor"].as_str() {
+        _ if wait => wait_for,
+        Some(gate::runner::SIGN_IN) => gate::runner::SIGN_IN_WAIT,
+        _ => Duration::ZERO,
+    };
     let mut v = loop {
         let mut body = json!({"id": id, "requester": requester()});
         for (k, on) in [("sound", sound), ("force", force), ("wait", wait)] {
@@ -4541,7 +4547,7 @@ fn studio_up(id: &str, sound: bool, force: bool, wait: bool, wait_for: Duration,
         }
         match http(port, "POST", "/gate/studio/up", Some(body)) {
             Ok((200, v)) => break v,
-            Ok((409, v)) if v["retry"] == true && (wait && started.elapsed() < wait_for || v["waitingFor"] == gate::runner::SIGN_IN && started.elapsed() < gate::runner::SIGN_IN_WAIT) => {
+            Ok((409, v)) if v["retry"] == true && started.elapsed() < most(&v) => {
                 serve_gone = v["waitingFor"] == "serve";
                 // Say what it waits for (a slot, memory, a serve restarting) whenever that
                 // changes, and the numbers again every 30 s while it waits for memory.
